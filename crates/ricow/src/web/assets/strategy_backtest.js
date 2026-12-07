@@ -59,6 +59,10 @@
       body = { strategy: strategy, pair: pair, interval: interval, days: days, params: params };
       const fee = optionalNumber("sg-bt-fee", t("sgFee"), false);
       if (fee !== undefined) body.fee = fee;
+      const feeSide = optionalNumber("sg-bt-fee-side", t("sgFeeSide"), false);
+      if (feeSide !== undefined) body.fee_side = feeSide;
+      const minNotional = optionalNumber("sg-bt-min-notional", t("sgMinNotional"), false);
+      if (minNotional !== undefined) body.min_notional = minNotional;
       const cash = optionalNumber("sg-bt-cash", t("sgCash"), false);
       if (cash !== undefined) body.cash = cash;
       const leverage = optionalNumber("sg-bt-leverage", t("sgLeverage"), true);
@@ -357,11 +361,13 @@
     const line = h("div", "sg-cost-line");
     const parts = [
       [t("sgCostFee"), n(cost.fee_maker_bps, 1) + " / " + n(cost.fee_taker_bps, 1) + " bps"],
+      cost.fee_side != null ? [t("sgCostFeeSide"), n(cost.fee_side, 4)] : null,
+      cost.min_notional != null ? [t("sgCostMinNotional"), n(cost.min_notional, 0)] : null,
       [t("sgCostSlip"), n(cost.slippage_bps, 1) + " bps"],
       [t("sgCostPen"), n(cost.limit_fill_penetration_bps, 1) + " bps"],
       [t("sgCostCash"), n(cost.initial_cash, 0)],
       [t("sgCostLev"), n(cost.leverage, 1) + "x"],
-    ];
+    ].filter(Boolean);
     for (const [k, v] of parts) {
       const item = h("span", "sg-cost-item");
       item.appendChild(h("span", "sg-cost-key", k));

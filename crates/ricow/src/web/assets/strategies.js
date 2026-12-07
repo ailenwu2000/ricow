@@ -400,6 +400,8 @@
     sgDays: "天数",
     sgAdvanced: "高级项(可选)",
     sgFee: "手续费率",
+    sgFeeSide: "单边费率",
+    sgMinNotional: "最小名义",
     sgCash: "初始资金",
     sgLeverage: "杠杆",
     sgStartBt: "开始回测",
@@ -495,6 +497,8 @@
     // 054 P3-4: 成本假设(审计 #4)。滑点默认 0(乐观), 不写出来用户永远不知道这条曲线是零滑点下的。
     sgCostTitle: "本回测的成本假设",
     sgCostFee: "费率",
+    sgCostFeeSide: "单边费率",
+    sgCostMinNotional: "最小名义",
     sgCostSlip: "滑点",
     sgCostPen: "限价穿透",
     sgCostCash: "本金",
@@ -814,6 +818,8 @@
     sgDays: "Days",
     sgAdvanced: "Advanced (optional)",
     sgFee: "Fee rate",
+    sgFeeSide: "Fee side",
+    sgMinNotional: "Min notional",
     sgCash: "Initial cash",
     sgLeverage: "Leverage",
     sgStartBt: "Run backtest",
@@ -897,6 +903,8 @@
     // 054 P3-4: cost assumptions.
     sgCostTitle: "Cost assumptions for this backtest",
     sgCostFee: "Fee",
+    sgCostFeeSide: "Fee side",
+    sgCostMinNotional: "Min notional",
     sgCostSlip: "Slippage",
     sgCostPen: "Limit penetration",
     sgCostCash: "Cash",
@@ -1282,6 +1290,10 @@
       R.TEXT.zh.sgAdvanced + "</summary><div class='sg-bt-grid'>" +
       "<label><span" + bi("sgFee") + ">" + R.TEXT.zh.sgFee + "</span>" +
       '<input id="sg-bt-fee" class="sg-input" type="number" step="any" /></label>' +
+      "<label><span" + bi("sgFeeSide") + ">" + R.TEXT.zh.sgFeeSide + "</span>" +
+      '<input id="sg-bt-fee-side" class="sg-input" type="number" step="any" min="0" /></label>' +
+      "<label><span" + bi("sgMinNotional") + ">" + R.TEXT.zh.sgMinNotional + "</span>" +
+      '<input id="sg-bt-min-notional" class="sg-input" type="number" step="any" min="0" /></label>' +
       "<label><span" + bi("sgCash") + ">" + R.TEXT.zh.sgCash + "</span>" +
       '<input id="sg-bt-cash" class="sg-input" type="number" step="any" /></label>' +
       "<label><span" + bi("sgLeverage") + ">" + R.TEXT.zh.sgLeverage + "</span>" +

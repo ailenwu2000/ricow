@@ -157,6 +157,10 @@
 
     // 回测表单 pair 跟随当前实例, 周期/天数保留用户上次输入。
     if (!$("sg-bt-pair").value) $("sg-bt-pair").value = detail.pair || DEFAULT_PAIR;
+    // 单边费率/最小名义预填策略 TOML `[backtest]` 声明值(留空 = 沿用声明, 不覆盖)。
+    const btDecl = detail.backtest || {};
+    if (!$("sg-bt-fee-side").value && btDecl.fee_side != null) $("sg-bt-fee-side").value = btDecl.fee_side;
+    if (!$("sg-bt-min-notional").value && btDecl.min_notional != null) $("sg-bt-min-notional").value = btDecl.min_notional;
 
     // 参数寻优下拉(P2-7): 参数键来自清单注册表 + 实例当前值(去重)。
     fillSweepParams();

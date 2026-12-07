@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use ricow_core::{
     Balance, CoreResult, Exchange, FundingIncome, Kline, Market, OrderAck, OrderBook,
-    OrderBookUpdate, OrderInfo, OrderRequest, OrderSide, OrderType, Position, UserEvent,
+    OrderBookUpdate, OrderInfo, OrderRequest, OrderSide, OrderType, Position, TradeFee, UserEvent,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -300,6 +300,10 @@ impl Exchange for BnFuturesExchange {
     /// 资金费流水 (014): 走 fapi `/fapi/v1/income`, 以**交易所账单**为准(不自算费率×名义)。
     async fn funding_income(&self, start_ms: i64, limit: u32) -> CoreResult<Vec<FundingIncome>> {
         self.client.income("FUNDING_FEE", start_ms, limit).await
+    }
+
+    async fn get_trade_fee(&self, pair: &str) -> CoreResult<TradeFee> {
+        self.client.commission_rate(pair).await
     }
 
     async fn subscribe_orderbook(

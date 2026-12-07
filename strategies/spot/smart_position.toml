@@ -35,26 +35,6 @@ default = "1h"
 group = "基础配置"
 
 [[params]]
-key = "fee_side"
-name = "单边费率"
-name_en = "Fee per Side"
-type = "f64"
-desc = "单边手续费率(0.001 = 现货 0.1%/边; 调仓量含费修正用)"
-desc_en = "Commission rate per side (0.001 = 0.1% per side; used for fee-adjusted rebalancing sizes)"
-default = 0.001
-group = "基础配置"
-
-[[params]]
-key = "min_notional"
-name = "单笔最小名义"
-name_en = "Min Order Notional"
-type = "f64"
-desc = "单笔调仓最小名义金额(USDT); 低于它跳过该笔(防碎单磨损)"
-desc_en = "Minimum notional per rebalancing order (USDT); smaller orders are skipped to avoid dust churn"
-default = 5
-group = "基础配置"
-
-[[params]]
 key = "universe"
 name = "组合标的"
 name_en = "Asset Universe"
@@ -133,3 +113,8 @@ desc = "利息估算年化(0.02 = 2%; 仅用于停机报告 stat_earn_interest_e
 desc_en = "Annualized rate used to estimate savings interest (0.02 = 2%); report-only estimate, never booked"
 default = 0.02
 group = "现金理财"
+
+[backtest]
+# 回测配置: 单边费率/单笔最小名义(策略按名读取; 实盘由交易所实际值覆盖)。
+fee_side = 0.001
+min_notional = 5

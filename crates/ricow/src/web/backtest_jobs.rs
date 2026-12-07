@@ -426,6 +426,12 @@ pub(super) struct BacktestRequest {
     /// 手续费 bps(maker/taker 同设)。
     #[serde(default)]
     fee: Option<f64>,
+    /// 单边费率(如 0.001; 覆盖策略 TOML `[backtest].fee_side`)。
+    #[serde(default)]
+    fee_side: Option<f64>,
+    /// 单笔最小名义(quote; 覆盖策略 TOML `[backtest].min_notional`)。
+    #[serde(default)]
+    min_notional: Option<f64>,
     /// 初始现金(quote)。
     #[serde(default)]
     cash: Option<f64>,
@@ -525,6 +531,12 @@ pub(super) struct CostAssumption {
     pub(super) initial_cash: f64,
     /// 合约杠杆(现货恒为 1.0 —— 现货没有杠杆这件事要说清楚, 不能显示策略里残留的值)。
     pub(super) leverage: f64,
+    /// 生效单边费率(三层合并后的 `[backtest].fee_side`; `None` = 未声明, 策略 Lua 兜底默认生效)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fee_side: Option<f64>,
+    /// 生效单笔最小名义(同上)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) min_notional: Option<f64>,
     /// 滑点是否为 0 —— 前端据此提示"收益被系统性高估"。
     ///
     /// 判据在服务端算好而不让前端自己比 `0.0`: 浮点相等的口径放在两端会各写一遍。
@@ -541,6 +553,8 @@ pub(super) fn cost_assumption(out: &crate::commands::backtest::BacktestOutcome) 
         limit_fill_penetration_bps: p.limit_fill_penetration_bps,
         initial_cash: p.initial_cash,
         leverage: if out.is_futures { p.leverage } else { 1.0 },
+        fee_side: p.fee_side,
+        min_notional: p.min_notional,
         zero_slippage: p.slippage_bps <= 0.0,
     }
 }
@@ -618,6 +632,9 @@ pub(super) async fn start_backtest(
             )));
         }
     }
+    check_non_negative("fee_side", req.fee_side.unwrap_or(0.0)).map_err(WebError::bad_request)?;
+    check_non_negative("min_notional", req.min_notional.unwrap_or(0.0))
+        .map_err(WebError::bad_request)?;
     // 参数值类型与保存端点同一套转换(键名错误带键名 400)。
     // 051 复核 B9: 先拒引擎内部键 —— 与 sweep/optimize 同判据(此前只有本端点漏了)。
     reject_internal_param_keys(req.params.keys().map(String::as_str))?;
@@ -641,6 +658,8 @@ pub(super) async fn start_backtest(
         fee,
         fee_maker: None,
         fee_taker: None,
+        fee_side: req.fee_side,
+        min_notional: req.min_notional,
         slippage_bps: None,
         limit_fill_penetration_bps: None,
         cash: req.cash,
@@ -871,6 +890,8 @@ pub(super) async fn start_sweep(
                     fee,
                     fee_maker: None,
                     fee_taker: None,
+                    fee_side: None,
+                    min_notional: None,
                     slippage_bps: None,
                     limit_fill_penetration_bps: None,
                     cash,
@@ -1173,6 +1194,8 @@ pub(super) async fn start_optimize(
                     fee,
                     fee_maker: None,
                     fee_taker: None,
+                    fee_side: None,
+                    min_notional: None,
                     slippage_bps: None,
                     limit_fill_penetration_bps: None,
                     cash,

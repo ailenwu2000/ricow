@@ -99,9 +99,12 @@
 | 杠杆 L | 1x(合约;上限默认 10x,超限报错) | 逐仓开仓保证金 = 名义/L;`--max-leverage` 显式放宽(知情,2026-09-05 方案 A 落地) |
 | 维持保证金率 MMR | symbol 首档内置表(BTC 0.4%…),表外回落 1.0% | leverageBracket 实测表(2026-09-05,见 §十一 T7);`--mmr-pct` 覆盖;不再用 exchangeInfo 误导值 |
 | 资金费率 | 0.01%/8h(合约) | 参数化,可设 0 关闭(D3) |
+| 单边费率 `fee_side` | **无内置默认**(策略 TOML `[backtest]` 声明;未声明=策略 Lua 自身兜底) | 回测配置项: 策略 sizing/网格算距按名读, resolve 后写回 params 池;实盘以交易所实际费率覆盖 |
+| 单笔最小名义 `min_notional` | **无内置默认**(同上) | 回测配置项: 同上;实盘以 exchangeInfo MIN_NOTIONAL 过滤器覆盖 |
 
 **配置三层**(从高到低覆盖): ① 单次回测 CLI 参数(每次可单独配置)② 策略 TOML `[backtest]` 段(持久默认,随策略走)③ 本表内置默认。
 > 产品视角: 成本假设是回测结论的前提(费率对网格策略尤其致命),必须能按场景对比试验——三层配置一次到位;不引入额外全局配置文件(YAGNI,TOML 即持久层)。
+> **交易所相关项**(`fee_side`/`min_notional`): 不进策略 `[[params]]` 清单(策略只保留纯策略参数), 归 `[backtest]` 段声明。回测: CLI `--fee-side`/`--min-notional` 或 Web 回测表单「高级项」可单次覆盖, resolve 后写回 params 池供策略按名读取。实盘: 启动时查交易所实际值(现货 tradeFee / 合约 commissionRate 取 maker/taker 大者; min_notional 取 exchangeInfo 过滤器)覆盖声明值, 查询失败一条 WARN 保留声明值、不阻断启动。撮合层手续费仍走上表 maker/taker bps, 不读这两个键。
 
 > Bug B 修复点: 手续费必须真实进出余额,不能只进报告。
 

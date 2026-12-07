@@ -390,9 +390,14 @@ TOML 的 `params` 里用 `script_path` 引用脚本(相对 `strategies/` 或绝�
 
 清单 `[[params]]` 字段: `key`/`name`/`type`(`f64|i64|string|bool|enum`)/`desc`/`default`/`required`/`options`,
 外加可选 `group`(分组名)与可选英文字段 `name_en`/`desc_en`(与 `name`/`desc` 同语义)。**分组是表现层数据, 引擎不读**: Web 参数表单按组渲染小节标题, 声明顺序即表单顺序,
-同名分组应连续声明。**分层约定**: 第一个分组固定为 `基础配置` = 运行环境/资金/成本项(`interval`/`invest_cash`/
-`fee_side`/`min_notional` 等; `pair` 是保留键, 表单里独立成交易对字段), 其后各分组为策略语义参数
+同名分组应连续声明。**分层约定**: 第一个分组固定为 `基础配置` = 运行环境/资金项(`interval`/`invest_cash`; `pair` 是保留键, 表单里独立成交易对字段), 其后各分组为策略语义参数
 —— 即 FMZ 的「配置参数 vs 策略参数」= 「基础配置组 vs 其余组」。
+
+**交易所相关项不进 `[[params]]`**: `fee_side`(单边费率, 策略 sizing/网格算距按名读)与 `min_notional`(单笔最小名义)
+声明在策略 TOML 的 `[backtest]` 段 —— 回测按三层合并(内置默认 < `[backtest]` 段 < CLI `--fee-side`/`--min-notional`
+或 Web 回测表单「高级项」单次覆盖)resolve 后写回 params 池, 策略按名读取(`num(ctx, "fee_side", 兜底)`);
+未声明则不写回, 策略 Lua 自身兜底默认生效。实盘启动时以交易所实际值覆盖(费率取 maker/taker 大者;
+查询失败一条 WARN 保留声明值, 不阻断启动)。
 
 清单顶层支持可选英文字段 `name_en`/`summary_en`/`description_en`, 参数级支持 `name_en`/`desc_en`
 (均与对应中文字段同语义)。Web/CLI 在英文界面态择优展示英文字段, 缺省回退中文; 旧清单无英文字段照常工作。

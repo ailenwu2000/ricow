@@ -686,6 +686,12 @@ pub(crate) fn resolve_builtin_script(mut config: StrategyConfig) -> CoreResult<S
         if cfg_bt.margin_mode.is_none() {
             cfg_bt.margin_mode = bt.margin_mode;
         }
+        if cfg_bt.fee_side.is_none() {
+            cfg_bt.fee_side = bt.fee_side;
+        }
+        if cfg_bt.min_notional.is_none() {
+            cfg_bt.min_notional = bt.min_notional;
+        }
     }
     // ---- 清单默认值注入 (032 复审 B) ----
     for p in &manifest.params {
@@ -910,7 +916,6 @@ mod tests {
             Some(0.002),
             "清单默认值应注入生效 params"
         );
-        assert_eq!(resolved.params.get("fee_side").and_then(|v| v.as_f64()), Some(0.0005));
         assert_eq!(resolved.params.get("interval").and_then(|v| v.as_str()), Some("1h"));
         // 用户显式值不被覆盖
         assert_eq!(resolved.params.get("atr_mult").and_then(|v| v.as_f64()), Some(2.0));
@@ -920,11 +925,11 @@ mod tests {
         // market/position_mode/杠杆回填不受注入影响
         assert_eq!(resolved.market, "futures");
         assert_eq!(resolved.position_mode, "hedge");
-        assert_eq!(
-            resolved.backtest.unwrap().leverage,
-            Some(2.0),
-            "default_leverage 应回填 [backtest].leverage"
-        );
+        let bt = resolved.backtest.unwrap();
+        assert_eq!(bt.leverage, Some(2.0), "default_leverage 应回填 [backtest].leverage");
+        // `fee_side`/`min_notional` 不再是 [[params]] 清单参数: 逐字段合并进生效 [backtest] 段。
+        assert_eq!(bt.fee_side, Some(0.0005), "清单 [backtest].fee_side 应合并进生效配置");
+        assert_eq!(bt.min_notional, Some(5.0), "清单 [backtest].min_notional 应合并进生效配置");
     }
 
     #[test]

@@ -15,14 +15,14 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ricow_core::{
-    Balance, CoreError, CoreResult, FundingIncome, Kline, Market, OrderBook, OrderInfo,
+    Balance, CoreError, CoreResult, FundingIncome, Kline, Market, OrderBook, OrderInfo, TradeFee,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::client::{
-    build_query_string, check_bn_response, parse_levels, sign_hmac_sha256, validate_base_url,
-    warn_base_url_override,
+    build_query_string, check_bn_response, dec_fee_rate, parse_levels, sign_hmac_sha256,
+    validate_base_url, warn_base_url_override,
 };
 use crate::retry::{send_with_retry, status_error, RequestKind, RetryPolicy};
 
@@ -324,6 +324,17 @@ impl FuturesClient {
     pub async fn get_positions(&self, symbol: &str) -> CoreResult<Value> {
         let params = vec![("symbol".to_string(), symbol.to_uppercase())];
         self.signed_get("/fapi/v2/positionRisk", &params).await
+    }
+
+    /// `GET /fapi/v1/commissionRate?symbol=X` → 合约交易对单边 maker/taker 费率。
+    pub async fn commission_rate(&self, symbol: &str) -> CoreResult<TradeFee> {
+        let params = vec![("symbol".to_string(), symbol.to_uppercase())];
+        let v = self.signed_get("/fapi/v1/commissionRate", &params).await?;
+        let maker = dec_fee_rate(&v["makerCommission"])
+            .ok_or_else(|| CoreError::Parse(format!("commissionRate maker 解析失败: {v}")))?;
+        let taker = dec_fee_rate(&v["takerCommission"])
+            .ok_or_else(|| CoreError::Parse(format!("commissionRate taker 解析失败: {v}")))?;
+        Ok(TradeFee { maker, taker })
     }
 
     /// 提取 positionRisk 数组中 amount 非零的首条持仓 (无则 None)。

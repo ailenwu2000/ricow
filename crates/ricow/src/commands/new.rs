@@ -135,6 +135,9 @@ pub fn run(args: NewArgs) -> CoreResult<()> {
         mmr_pct: Some(bt.mmr_pct),
         funding_rate_8h: Some(bt.funding_rate_8h),
         margin_mode: Some(bt.margin_mode),
+        // 交易所相关回测项: 引擎无内置默认, 照搬模板 TOML 的 `[backtest]` 声明值。
+        fee_side: entry.manifest.backtest.as_ref().and_then(|b| b.fee_side),
+        min_notional: entry.manifest.backtest.as_ref().and_then(|b| b.min_notional),
     });
 
     // ⑤ 落盘 (复用 deploy/Web 同一内核: 同名拒绝覆盖 / 写 toml 失败回收 .lua)。

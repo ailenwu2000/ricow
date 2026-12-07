@@ -65,6 +65,12 @@ pub struct BacktestArgs {
     /// taker 手续费 (bps)
     #[arg(long = "fee-taker")]
     pub fee_taker: Option<f64>,
+    /// 单边费率 (比率, 0.001 = 0.1%/边; 策略 sizing 读取, 覆盖策略 `[backtest].fee_side` 声明)
+    #[arg(long = "fee-side")]
+    pub fee_side: Option<f64>,
+    /// 单笔最小名义 (quote; 策略防碎单阈值, 覆盖策略 `[backtest].min_notional` 声明)
+    #[arg(long = "min-notional")]
+    pub min_notional: Option<f64>,
     /// 市价滑点 (bps)
     #[arg(long = "slippage-bps")]
     pub slippage_bps: Option<f64>,
@@ -247,6 +253,10 @@ pub(crate) struct BacktestRunSpec {
     pub(crate) fee_maker: Option<f64>,
     /// taker 手续费 (bps)。
     pub(crate) fee_taker: Option<f64>,
+    /// 单边费率 (比率; 写回 params 池 `fee_side`, 策略 sizing 读取)。
+    pub(crate) fee_side: Option<f64>,
+    /// 单笔最小名义 (quote; 写回 params 池 `min_notional`)。
+    pub(crate) min_notional: Option<f64>,
     /// 市价滑点 (bps)。
     pub(crate) slippage_bps: Option<f64>,
     /// 038 P1-A: 限价成交所需穿透深度 (bps)。
@@ -286,6 +296,8 @@ impl BacktestRunSpec {
             fee,
             fee_maker,
             fee_taker,
+            fee_side,
+            min_notional,
             slippage_bps,
             limit_fill_penetration_bps,
             cash,
@@ -325,6 +337,8 @@ impl BacktestRunSpec {
             fee,
             fee_maker,
             fee_taker,
+            fee_side,
+            min_notional,
             slippage_bps,
             limit_fill_penetration_bps,
             cash,
@@ -351,6 +365,12 @@ impl BacktestRunSpec {
         }
         if let Some(v) = self.fee_taker {
             ov.fee_taker_bps = Some(v);
+        }
+        if let Some(v) = self.fee_side {
+            ov.fee_side = Some(v);
+        }
+        if let Some(v) = self.min_notional {
+            ov.min_notional = Some(v);
         }
         if let Some(v) = self.slippage_bps {
             ov.slippage_bps = Some(v);
@@ -489,6 +509,14 @@ fn apply_backtest_overrides(
     config.params.insert("max_leverage".into(), ConfigValue::Float(params.max_leverage));
     config.params.insert("mmr_pct".into(), ConfigValue::Float(params.mmr_pct));
     config.params.insert("funding_rate_8h".into(), ConfigValue::Float(params.funding_rate_8h));
+    // 交易所相关回测项: 三层合并结果 (CLI 覆盖 > TOML 声明) 按名写回 params 池,
+    // 引擎 resolve 时 params 池同名 key 优先 —— 单次覆盖全链路生效; 未声明不写 (Lua 兜底)。
+    if let Some(v) = params.fee_side {
+        config.params.insert("fee_side".into(), ConfigValue::Float(v));
+    }
+    if let Some(v) = params.min_notional {
+        config.params.insert("min_notional".into(), ConfigValue::Float(v));
+    }
     Ok(params)
 }
 

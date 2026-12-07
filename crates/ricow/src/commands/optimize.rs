@@ -265,6 +265,8 @@ pub(crate) async fn run_optimize<W: Write + Send>(
             fee: None,
             fee_maker: None,
             fee_taker: None,
+            fee_side: None,
+            min_notional: None,
             slippage_bps: None,
             limit_fill_penetration_bps: None,
             cash: None,

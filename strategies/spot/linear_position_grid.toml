@@ -45,26 +45,6 @@ default = 0
 group = "基础配置"
 
 [[params]]
-key = "fee_side"
-name = "单边费率"
-name_en = "Fee per Side"
-type = "f64"
-desc = "单边手续费率(0.001 = 现货 0.1%/边)"
-desc_en = "Commission rate per side (0.001 = 0.1% per side)"
-default = 0.001
-group = "基础配置"
-
-[[params]]
-key = "min_notional"
-name = "单笔最小名义"
-name_en = "Min Order Notional"
-type = "f64"
-desc = "单笔最小名义金额"
-desc_en = "Minimum notional per order"
-default = 5
-group = "基础配置"
-
-[[params]]
 key = "start_price"
 name = "开始价格"
 name_en = "Start Price"
@@ -204,3 +184,8 @@ desc = "最高点回撤 ≥ 该倍数 × ATR 且盈利达标时清仓止盈"
 desc_en = "Liquidates once price retraces from its high by this multiple of volatility and profit is in range"
 default = 3
 group = "动态止盈"
+
+[backtest]
+# 回测配置: 单边费率/单笔最小名义(策略按名读取; 实盘由交易所实际值覆盖)。
+fee_side = 0.001
+min_notional = 5

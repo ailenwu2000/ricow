@@ -1181,6 +1181,23 @@ impl Engine {
                 },
             )?;
 
+        // ①' 交易所环境注入: `fee_side`/`min_notional` 是回测配置项, 实盘以交易所实际值为准
+        // (exchangeInfo 过滤器 + 实际费率); 费率查询失败 = WARN + 保留配置声明值, 不阻断启动。
+        let mut config = config;
+        let fee = match exchange.get_trade_fee(&pair).await {
+            Ok(f) => Some(f),
+            Err(e) => {
+                tracing::warn!(
+                    target: "engine", name = %strategy_name, pair = %pair,
+                    "查询交易所费率失败, fee_side 保留回测配置声明值: {e}"
+                );
+                None
+            }
+        };
+        for note in crate::live::apply_exchange_env(&mut config, &market, fee) {
+            tracing::info!(target: "engine", name = %strategy_name, "实盘交易所环境: {note}");
+        }
+
         let rt = tokio::runtime::Handle::current();
         let mut ctx = LiveContext::new(exchange.clone(), config.clone(), rt);
         // 预装 K 线历史见 on_init 之后 —— 须先跑声明阶段收集 need_klines。

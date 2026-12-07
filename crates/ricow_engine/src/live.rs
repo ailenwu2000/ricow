@@ -6,10 +6,51 @@
 //! - 停机清理: 撤单兜底 → 可选平仓 → 残留复查, 顺序与幂等在此固化。
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use ricow_core::{Market, OrderAction, OrderInfo, OrderRequest, OrderSide, OrderType, Position};
-use ricow_strategy::{floor_to_step, is_owned, MAX_CLIENT_ORDER_ID_LEN};
+use ricow_core::{
+    Market, OrderAction, OrderInfo, OrderRequest, OrderSide, OrderType, Position, TradeFee,
+};
+use ricow_strategy::{
+    floor_to_step, is_owned, ConfigValue, StrategyConfig, MAX_CLIENT_ORDER_ID_LEN,
+};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
+
+// ---- 交易所环境注入 (回测配置项 → 实盘实际值) ----
+
+/// 把交易所实际值写回 params 池, 覆盖回测配置声明:
+/// - `min_notional` ← exchangeInfo 该 pair 过滤器 (无过滤器则保留声明值);
+/// - `fee_side` ← 实际 maker/taker 取大者 (保守口径; 查询失败传 None = 保留声明值)。
+/// 返回「声明→实际」明细行, 供调用方落日志。纯函数, 便于单测。
+pub fn apply_exchange_env(
+    cfg: &mut StrategyConfig,
+    market: &Market,
+    fee: Option<TradeFee>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(mn) = market.min_notional {
+        if let Some(v) = mn.to_f64() {
+            let prev = cfg.get_f64("min_notional");
+            cfg.params.insert("min_notional".into(), ConfigValue::Float(v));
+            notes.push(format!(
+                "min_notional: {} -> {v}",
+                prev.map(|p| p.to_string()).unwrap_or_else(|| "未声明".into())
+            ));
+        }
+    }
+    if let Some(f) = fee {
+        if let Some(v) = f.maker.max(f.taker).to_f64() {
+            let prev = cfg.get_f64("fee_side");
+            cfg.params.insert("fee_side".into(), ConfigValue::Float(v));
+            notes.push(format!(
+                "fee_side: {} -> {v} (maker={} taker={})",
+                prev.map(|p| p.to_string()).unwrap_or_else(|| "未声明".into()),
+                f.maker,
+                f.taker
+            ));
+        }
+    }
+    notes
+}
 
 // ---- 时钟预检 (FR-008 / D8) ----
 
@@ -545,6 +586,51 @@ mod tests {
             margin_mode: None,
             is_delisted: false,
         }
+    }
+
+    fn env_cfg(pairs: &[(&str, f64)]) -> StrategyConfig {
+        let mut params = std::collections::HashMap::new();
+        for (k, v) in pairs {
+            params.insert(k.to_string(), ConfigValue::Float(*v));
+        }
+        StrategyConfig {
+            name: "t".into(),
+            strategy_type: "lua".into(),
+            enabled: true,
+            exchange: "binance".into(),
+            params,
+            dry_run_started_at: None,
+            live_enabled: false,
+            market: "spot".into(),
+            position_mode: "one-way".into(),
+            backtest: None,
+        }
+    }
+
+    /// 交易所环境注入: 实际值覆盖 params 池声明值 (fee_side 取 maker/taker 大者);
+    /// 费率查询失败 / 无 min_notional 过滤器 → 零注入, 声明值原样保留。
+    #[test]
+    fn test_apply_exchange_env_overrides_and_notes() {
+        let mut cfg = env_cfg(&[("fee_side", 0.001)]);
+        let mkt = Market { min_notional: Some(dec!(5)), ..market(dec!(0.001), None) };
+        let fee = TradeFee { maker: dec!(0.0002), taker: dec!(0.0007) };
+        let notes = apply_exchange_env(&mut cfg, &mkt, Some(fee));
+        assert!((cfg.get_f64("fee_side").unwrap() - 0.0007).abs() < 1e-12, "应取大者 0.0007");
+        assert_eq!(cfg.get_f64("min_notional"), Some(5.0));
+        assert!(
+            notes.iter().any(|n| n.contains("fee_side") && n.contains("0.001 -> 0.0007")),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("min_notional") && n.contains("未声明 -> 5")),
+            "{notes:?}"
+        );
+
+        let mut cfg2 = env_cfg(&[("fee_side", 0.001)]);
+        let notes2 = apply_exchange_env(&mut cfg2, &market(dec!(0.001), None), None);
+        assert!(notes2.is_empty(), "查询失败+无过滤器应零注入: {notes2:?}");
+        assert_eq!(cfg2.get_f64("fee_side"), Some(0.001), "保留声明值");
+        assert_eq!(cfg2.get_f64("min_notional"), None);
     }
 
     fn perp_market(min_size: Decimal, step: Option<Decimal>) -> Market {

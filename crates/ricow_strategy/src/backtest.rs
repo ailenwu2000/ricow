@@ -373,6 +373,13 @@ impl BacktestContext {
         if let Some(v) = config.get_f64("fee_taker_bps") {
             p.fee_taker_bps = v;
         }
+        // 回测配置项 params 池覆盖 (CLI --fee-side/--min-notional 按名写回, 同 slippage_bps 路径)。
+        if let Some(v) = config.get_f64("fee_side") {
+            p.fee_side = Some(v);
+        }
+        if let Some(v) = config.get_f64("min_notional") {
+            p.min_notional = Some(v);
+        }
         if let Some(v) = config.get_f64("leverage") {
             p.leverage = v;
         }
@@ -410,6 +417,14 @@ impl BacktestContext {
             ("funding_rate_8h", p.funding_rate_8h),
         ] {
             config.params.insert(key.into(), ConfigValue::Float(v));
+        }
+        // 回测配置项写回: `[backtest].fee_side`/`min_notional` 声明后策略按名读到同源值;
+        // 未声明不写回 (Lua 自身兜底默认生效)。实盘路径由交易所实际值覆盖 (live.rs)。
+        if let Some(v) = p.fee_side {
+            config.params.insert("fee_side".into(), ConfigValue::Float(v));
+        }
+        if let Some(v) = p.min_notional {
+            config.params.insert("min_notional".into(), ConfigValue::Float(v));
         }
         config.params.insert("margin_mode".into(), ConfigValue::String(p.margin_mode.clone()));
         let fee_model = FeeModel::new(
@@ -4911,5 +4926,40 @@ mod tests {
             "尘仓不触发强平, 持仓不动"
         );
         assert_eq!(ctx.liquidation_count, 0);
+    }
+
+    /// 回测配置项写回: `[backtest].fee_side`/`min_notional` 声明后写进 params 池
+    /// (策略按名读到与配置同源的值); 未声明不写回 (Lua 自身兜底默认生效);
+    /// params 池显式值 (CLI --fee-side/--min-notional 按名写回路径) 覆盖声明值。
+    #[test]
+    fn test_backtest_fee_side_min_notional_writeback() {
+        let mk = |bt: Option<BacktestToml>| StrategyConfig {
+            name: "t".into(),
+            strategy_type: "lua".into(),
+            enabled: true,
+            exchange: "binance".into(),
+            params: Default::default(),
+            dry_run_started_at: None,
+            live_enabled: false,
+            market: "spot".into(),
+            position_mode: "one-way".into(),
+            backtest: bt,
+        };
+        let bal = || Balance { asset: "USDT".into(), free: dec!(10000), locked: Decimal::ZERO };
+
+        let declared =
+            BacktestToml { fee_side: Some(0.001), min_notional: Some(5.0), ..Default::default() };
+        let ctx = BacktestContext::new(mk(Some(declared)), bal());
+        assert_eq!(ctx.config.get_f64("fee_side"), Some(0.001), "声明值应写回 params 池");
+        assert_eq!(ctx.config.get_f64("min_notional"), Some(5.0));
+
+        let ctx2 = BacktestContext::new(mk(None), bal());
+        assert_eq!(ctx2.config.get_f64("fee_side"), None, "未声明不写回, Lua 兜底默认生效");
+        assert_eq!(ctx2.config.get_f64("min_notional"), None);
+
+        let mut cfg3 = mk(None);
+        cfg3.params.insert("fee_side".into(), ConfigValue::Float(0.0002));
+        let ctx3 = BacktestContext::new(cfg3, bal());
+        assert_eq!(ctx3.config.get_f64("fee_side"), Some(0.0002), "params 池显式值原样保留");
     }
 }

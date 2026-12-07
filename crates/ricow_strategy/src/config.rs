@@ -192,6 +192,11 @@ impl RawStrategyToml {
 pub struct BacktestToml {
     pub fee_maker_bps: Option<f64>,
     pub fee_taker_bps: Option<f64>,
+    /// 单边费率 (0.001 = 0.1%/边): 策略 sizing 读取的费率假设 (回测配置项,
+    /// 实盘由交易所实际费率覆盖)。None = 不写回, 策略 Lua 用自身兜底默认。
+    pub fee_side: Option<f64>,
+    /// 单笔最小名义 (USDT): 策略防碎单阈值 (回测配置项, 实盘由 exchangeInfo 覆盖)。
+    pub min_notional: Option<f64>,
     pub slippage_bps: Option<f64>,
     /// 038 P1-A: 限价单成交所需**穿透**深度 (bps)。默认 0 = 触及即成交 (旧行为)。
     pub limit_fill_penetration_bps: Option<f64>,
@@ -212,6 +217,10 @@ pub struct BacktestParams {
     pub fee_maker_bps: f64,
     /// taker 手续费 bps (单边)。
     pub fee_taker_bps: f64,
+    /// 单边费率假设 (策略 sizing 读取, 写回 params 池 `fee_side`)。None = 不写回。
+    pub fee_side: Option<f64>,
+    /// 单笔最小名义 (写回 params 池 `min_notional`)。None = 不写回。
+    pub min_notional: Option<f64>,
     /// 市价单滑点 bps。
     pub slippage_bps: f64,
     /// 038 P1-A: 限价单成交所需**穿透**深度 (bps)。
@@ -242,6 +251,8 @@ impl Default for BacktestParams {
         Self {
             fee_maker_bps: 10.0,
             fee_taker_bps: 10.0,
+            fee_side: None,
+            min_notional: None,
             slippage_bps: 0.0,
             // 038 P1-A: 0 = 保持既有"触及即成交"行为 (默认不改既有回测数字)。
             limit_fill_penetration_bps: 0.0,
@@ -295,6 +306,12 @@ impl BacktestParams {
             if let Some(v) = bt.fee_taker_bps {
                 p.fee_taker_bps = v;
             }
+            if let Some(v) = bt.fee_side {
+                p.fee_side = Some(v);
+            }
+            if let Some(v) = bt.min_notional {
+                p.min_notional = Some(v);
+            }
             if let Some(v) = bt.slippage_bps {
                 p.slippage_bps = v;
             }
@@ -333,6 +350,12 @@ impl BacktestParams {
         }
         if let Some(v) = ov.fee_taker_bps {
             self.fee_taker_bps = v;
+        }
+        if let Some(v) = ov.fee_side {
+            self.fee_side = Some(v);
+        }
+        if let Some(v) = ov.min_notional {
+            self.min_notional = Some(v);
         }
         if let Some(v) = ov.slippage_bps {
             self.slippage_bps = v;
@@ -567,5 +590,30 @@ exchange = "binance"
         assert_eq!(p.fee_taker_bps, 5.0);
         assert_eq!(p.initial_cash, 100_000.0);
         assert_eq!(p.leverage, 1.0);
+    }
+
+    #[test]
+    fn test_resolve_fee_side_min_notional_layers() {
+        // 两键无内置魔法默认: 未声明 = None (策略 Lua 自身兜底生效)。
+        let p = BacktestParams::resolve(&spot_cfg(), &BacktestToml::default());
+        assert_eq!(p.fee_side, None);
+        assert_eq!(p.min_notional, None);
+
+        // TOML [backtest] 声明层。
+        let mut cfg2 = spot_cfg();
+        cfg2.backtest = Some(BacktestToml {
+            fee_side: Some(0.001),
+            min_notional: Some(5.0),
+            ..Default::default()
+        });
+        let p2 = BacktestParams::resolve(&cfg2, &BacktestToml::default());
+        assert_eq!(p2.fee_side, Some(0.001));
+        assert_eq!(p2.min_notional, Some(5.0));
+
+        // 单次覆盖层 (CLI/Web) 优先于 TOML; 未覆盖键保持 TOML 值。
+        let ov = BacktestToml { fee_side: Some(0.0002), ..Default::default() };
+        let p3 = BacktestParams::resolve(&cfg2, &ov);
+        assert_eq!(p3.fee_side, Some(0.0002));
+        assert_eq!(p3.min_notional, Some(5.0));
     }
 }

@@ -86,26 +86,6 @@ default = 0
 group = "基础配置"
 
 [[params]]
-key = "fee_side"
-name = "单边费率"
-name_en = "Fee per Side"
-type = "f64"
-desc = "单边手续费率(0.0005 = 合约 taker 0.05%/边)"
-desc_en = "Commission rate per side (0.0005 = 0.05% taker per side)"
-default = 0.0005
-group = "基础配置"
-
-[[params]]
-key = "min_notional"
-name = "单笔最小名义"
-name_en = "Min Order Notional"
-type = "f64"
-desc = "单笔最小名义金额(合约 SOLUSDT fapi 最小名义 5)"
-desc_en = "Minimum notional per order (the SOLUSDT futures floor is 5)"
-default = 5
-group = "基础配置"
-
-[[params]]
 key = "atr_interval"
 name = "ATR K 线周期"
 name_en = "ATR Candle Interval"
@@ -171,3 +151,6 @@ group = "爆仓监控"
 # 逐仓(--param margin_mode=isolated)开空按名义全额划转钱包保证金, 单边行情现金锁死、
 # 开空停摆(SOL 一年回测实证: isolated 525 次截断 vs cross 资金持续可用)。
 margin_mode = "cross"
+# 回测配置: 单边费率/单笔最小名义(策略按名读取; 实盘由交易所实际值覆盖)。
+fee_side = 0.0005
+min_notional = 5

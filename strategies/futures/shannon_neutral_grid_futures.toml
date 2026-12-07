@@ -74,26 +74,6 @@ default = 0
 group = "基础配置"
 
 [[params]]
-key = "fee_side"
-name = "单边费率"
-name_en = "Fee per Side"
-type = "f64"
-desc = "单边手续费率(0.0005 = 合约 taker 0.05%/边)"
-desc_en = "Commission rate per side (0.0005 = 0.05% taker per side)"
-default = 0.0005
-group = "基础配置"
-
-[[params]]
-key = "min_notional"
-name = "单笔最小名义"
-name_en = "Min Order Notional"
-type = "f64"
-desc = "单笔最小名义金额(合约 SOLUSDT fapi 最小名义 5)"
-desc_en = "Minimum notional per order (the SOLUSDT futures floor is 5)"
-default = 5
-group = "基础配置"
-
-[[params]]
 key = "start_price"
 name = "开始价格"
 name_en = "Start Price"
@@ -168,3 +148,6 @@ group = "爆仓监控"
 # 总名义, 组合权益扛清算(对齐币安全仓语义)。逐仓(isolated, CLI --param margin_mode=isolated)
 # 两腿独立清算, 完全中性也可能单腿爆仓。
 margin_mode = "cross"
+# 回测配置: 单边费率/单笔最小名义(策略按名读取; 实盘由交易所实际值覆盖)。
+fee_side = 0.0005
+min_notional = 5

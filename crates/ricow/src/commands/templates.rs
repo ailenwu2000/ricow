@@ -24,12 +24,7 @@ pub fn list_text() -> String {
             catalog::Source::Builtin => "内置",
             catalog::Source::User => "用户",
         };
-        let name_en = e
-            .manifest
-            .name_en
-            .as_deref()
-            .map(|n| format!(" / {n}"))
-            .unwrap_or_default();
+        let name_en = e.manifest.name_en.as_deref().map(|n| format!(" / {n}")).unwrap_or_default();
         out.push_str(&format!(
             "【{}·{src}】{}{name_en} — {}{}\n",
             e.manifest.id,

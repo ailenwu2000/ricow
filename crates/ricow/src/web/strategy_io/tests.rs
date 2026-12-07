@@ -584,7 +584,7 @@ fn test_builtin_manifest_params_have_english_fields() {
             n += 1;
         }
     }
-    assert!(n >= 60, "内置清单参数总数应不少于 60, 实得 {n}");
+    assert!(n >= 50, "内置清单参数总数应不少于 50, 实得 {n}");
 }
 
 /// 068 向后兼容: 旧参数行(无 name_en/desc_en)照常解析为 None, 序列化回写不凭空多出英文键。
@@ -2008,22 +2008,24 @@ fn test_keep_manifest_params_filters_and_warns() {
     let suggested = HashMap::from([
         ("atr_mult".to_string(), ConfigValue::Float(2.0)),
         ("spacing_pct".to_string(), ConfigValue::Float(0.02)), // 清单里没有 → 丢
-        ("min_notional".to_string(), ConfigValue::Integer(20)), // f64 参数收整数 → 归一成浮点
-        ("fee_side".to_string(), ConfigValue::String("x".into())), // 类型不符 → 丢
+        ("min_spacing_pct".to_string(), ConfigValue::Integer(20)), // f64 参数收整数 → 归一成浮点
+        ("liq_warn_ratio".to_string(), ConfigValue::String("x".into())), // 类型不符 → 丢
+        ("fee_side".to_string(), ConfigValue::Float(0.001)), // 已移入 [backtest] 段: 不再是清单参数 → 丢
     ]);
     let (kept, warns) = keep_manifest_params(suggested, &manifest);
     assert_eq!(kept.len(), 2, "{kept:?}");
     assert!(matches!(kept.get("atr_mult"), Some(ConfigValue::Float(f)) if (*f - 2.0).abs() < 1e-9));
     assert!(
-        matches!(kept.get("min_notional"), Some(ConfigValue::Float(f)) if (*f - 20.0).abs() < 1e-9)
+        matches!(kept.get("min_spacing_pct"), Some(ConfigValue::Float(f)) if (*f - 20.0).abs() < 1e-9)
     );
     assert!(!kept.contains_key("spacing_pct"), "清单外的键绝不能写进 TOML");
-    assert!(!kept.contains_key("fee_side"), "类型不符必须丢");
+    assert!(!kept.contains_key("liq_warn_ratio"), "类型不符必须丢");
+    assert!(!kept.contains_key("fee_side"), "回测配置项不进 [[params]] 清单, AI 参数面必须丢");
 
     let joined = warns.join("\n");
     assert!(joined.contains("spacing_pct") && joined.contains("不在本策略清单里"), "{joined}");
     assert!(joined.contains("改代码逻辑"), "要告诉用户正确路径: {joined}");
-    assert!(joined.contains("fee_side") && joined.contains("需要数值"), "{joined}");
+    assert!(joined.contains("liq_warn_ratio") && joined.contains("需要数值"), "{joined}");
 
     // 枚举取值校验(内置清单已无 enum 参数 → 内联构造一份带枚举项的清单)。
     let mut enum_manifest = manifest;
@@ -2174,7 +2176,7 @@ fn test_diff_params_reports_only_real_changes_with_source() {
     let manifest = catalog::find("shannon_grid_futures").unwrap().manifest;
     let kept = HashMap::from([
         ("atr_mult".to_string(), ConfigValue::Float(2.0)), // 变了
-        ("fee_side".to_string(), ConfigValue::Float(0.0005)), // 与默认值相同 → 不算改动
+        ("min_spacing_pct".to_string(), ConfigValue::Float(0.002)), // 与默认值相同 → 不算改动
     ]);
 
     // ① 从没保存过实例值: before 取清单默认值, 并标明"只是默认值"。
@@ -2191,7 +2193,7 @@ fn test_diff_params_reports_only_real_changes_with_source() {
         pair: Some("BTCUSDT".to_string()),
         current: HashMap::from([
             ("atr_mult".to_string(), ConfigValue::Float(1.5)),
-            ("fee_side".to_string(), ConfigValue::Float(0.0005)),
+            ("min_spacing_pct".to_string(), ConfigValue::Float(0.002)),
         ]),
     };
     let changed = diff_params(&kept, Some(&values), &manifest);

@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use crate::error::{CoreError, CoreResult};
 use crate::types::{
     Balance, FundingIncome, Kline, Market, OrderAck, OrderBook, OrderBookUpdate, OrderInfo,
-    OrderRequest, Position, UserEvent,
+    OrderRequest, Position, TradeFee, UserEvent,
 };
 
 /// 交易所抽象层。
@@ -92,6 +92,12 @@ pub trait Exchange: Send + Sync {
     /// 默认实现 = 空(现货无资金费概念), 合约实现覆盖之。
     async fn funding_income(&self, _start_ms: i64, _limit: u32) -> CoreResult<Vec<FundingIncome>> {
         Ok(Vec::new())
+    }
+
+    /// 查询交易对单边手续费率 (实盘启动注入 `fee_side` 的数据源)。
+    /// 默认实现 = 不支持 (上层保留回测配置声明值)。
+    async fn get_trade_fee(&self, _pair: &str) -> CoreResult<TradeFee> {
+        Err(CoreError::InvalidArgument("该交易所不支持查询手续费率".into()))
     }
 
     /// Simple Earn 活期理财 (060): 查询 `asset` 当前在理财的数量。

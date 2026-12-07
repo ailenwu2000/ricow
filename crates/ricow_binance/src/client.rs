@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
-use ricow_core::{CoreError, CoreResult, Kline, Market, OrderBook, OrderStatus, PriceLevel};
+use ricow_core::{
+    CoreError, CoreResult, Kline, Market, OrderBook, OrderStatus, PriceLevel, TradeFee,
+};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sha2::Sha256;
@@ -364,6 +366,21 @@ impl BinanceClient {
         check_bn_response(resp).await
     }
 
+    /// `GET /sapi/v1/asset/tradeFee?symbol=X` → 交易对单边 maker/taker 费率。
+    pub(crate) async fn trade_fee(&self, symbol: &str) -> CoreResult<TradeFee> {
+        let params = vec![("symbol".to_string(), symbol.to_uppercase())];
+        let resp = self.signed_get("/sapi/v1/asset/tradeFee", &params).await?;
+        let row = resp
+            .as_array()
+            .and_then(|rows| rows.first())
+            .ok_or_else(|| CoreError::Parse(format!("tradeFee 空响应: {resp}")))?;
+        let maker = dec_fee_rate(&row["makerCommission"])
+            .ok_or_else(|| CoreError::Parse(format!("tradeFee maker 解析失败: {row}")))?;
+        let taker = dec_fee_rate(&row["takerCommission"])
+            .ok_or_else(|| CoreError::Parse(format!("tradeFee taker 解析失败: {row}")))?;
+        Ok(TradeFee { maker, taker })
+    }
+
     pub(crate) async fn signed_post(
         &self,
         path: &str,
@@ -684,6 +701,13 @@ pub fn validate_quantity(min_qty: Decimal, step_size: Option<Decimal>, qty: Deci
             rem.is_zero() || (rem / s).abs() < Decimal::new(1, 12)
         }
     }
+}
+
+/// 费率字段解析: 兼容字符串口径 (现货 "0.00100000") 与数字口径 (合约 0.0002)。
+pub(crate) fn dec_fee_rate(v: &Value) -> Option<Decimal> {
+    v.as_str()
+        .and_then(|s| Decimal::from_str(s).ok())
+        .or_else(|| v.as_f64().and_then(Decimal::from_f64_retain))
 }
 
 pub(crate) fn parse_levels(arr: Option<&Vec<Value>>) -> Vec<PriceLevel> {

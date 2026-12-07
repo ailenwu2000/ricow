@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use ricow_core::{
     Balance, CoreResult, Exchange, Kline, Market, OrderAck, OrderBook, OrderBookUpdate, OrderInfo,
-    OrderRequest, OrderSide, OrderType, Position, UserEvent,
+    OrderRequest, OrderSide, OrderType, Position, TradeFee, UserEvent,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -194,6 +194,10 @@ impl Exchange for BnSpotExchange {
     async fn get_position(&self, _pair: &str) -> CoreResult<Option<Position>> {
         // 现货无持仓概念, 始终返回 None。
         Ok(None)
+    }
+
+    async fn get_trade_fee(&self, pair: &str) -> CoreResult<TradeFee> {
+        self.client.trade_fee(pair).await
     }
 
     async fn earn_balance(&self, asset: &str) -> CoreResult<Decimal> {

@@ -2503,6 +2503,8 @@ fn verify_spec(
         fee: None,
         fee_maker: None,
         fee_taker: None,
+        fee_side: None,
+        min_notional: None,
         slippage_bps: None,
         limit_fill_penetration_bps: None,
         // 054 T41: 用**用户填的本金**跑, 不是默认 10 万 —— 见 [`verify_generated`] 的说明。

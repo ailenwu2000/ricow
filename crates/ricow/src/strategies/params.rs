@@ -592,7 +592,11 @@ local c = num(ctx, "b_key", 9)
         let manifest = crate::strategies::catalog::StrategyManifest::parse(toml_src)
             .expect("内置清单应恒可解析");
 
-        let mut got_keys: Vec<&str> = got.iter().map(|h| h.key.as_str()).collect();
+        // `fee_side`/`min_notional` 是回测配置项(引擎通道键): Lua 按名读取但不在 [[params]]
+        // 清单 —— 比对集合随架构守卫白名单剔除(与 `is_engine_channel_key` 同口径)。
+        let engine_channel = ["fee_side", "min_notional"];
+        let mut got_keys: Vec<&str> =
+            got.iter().map(|h| h.key.as_str()).filter(|k| !engine_channel.contains(k)).collect();
         let mut want_keys: Vec<&str> = manifest.params.iter().map(|p| p.key.as_str()).collect();
         got_keys.sort_unstable();
         want_keys.sort_unstable();
@@ -640,7 +644,10 @@ local c = num(ctx, "b_key", 9)
         let manifest = crate::strategies::catalog::StrategyManifest::parse(toml_src)
             .expect("内置清单应恒可解析");
 
-        let mut got_keys: Vec<&str> = got.iter().map(|h| h.key.as_str()).collect();
+        // 同 linear_position_grid: 引擎通道键不进 [[params]] 比对。
+        let engine_channel = ["fee_side", "min_notional"];
+        let mut got_keys: Vec<&str> =
+            got.iter().map(|h| h.key.as_str()).filter(|k| !engine_channel.contains(k)).collect();
         let mut want_keys: Vec<&str> = manifest.params.iter().map(|p| p.key.as_str()).collect();
         got_keys.sort_unstable();
         want_keys.sort_unstable();

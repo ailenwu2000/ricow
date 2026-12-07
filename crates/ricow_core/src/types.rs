@@ -33,6 +33,16 @@ pub struct Market {
     pub is_delisted: bool,
 }
 
+// ---- TradeFee ----
+
+/// 交易对 maker/taker 手续费率 (小数口径, 0.001 = 0.1%)。实盘启动时向交易所查询,
+/// 取大者覆盖策略回测配置里的 `fee_side` 单边假设 (保守口径)。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct TradeFee {
+    pub maker: Decimal,
+    pub taker: Decimal,
+}
+
 // ---- Kline ----
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
