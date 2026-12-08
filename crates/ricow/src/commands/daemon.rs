@@ -107,25 +107,6 @@ async fn spawn_and_wait(root: &std::path::Path) -> CoreResult<DaemonReady> {
     )))
 }
 
-/// 确保 daemon 就绪 (幂等): 已在运行则直接返回其元信息, 否则后台拉起并等待。
-async fn ensure_daemon_ready(root: &std::path::Path) -> CoreResult<DaemonReady> {
-    ledger::ensure_dirs(root).map_err(|e| io_err("创建 run/ logs/ 目录失败", e))?;
-
-    if let Some(info) = live_daemon_inner(root, false).await {
-        return Ok(DaemonReady {
-            child_pid: info.pid,
-            log: ledger::logs_dir(root).join("daemon.log"),
-            info,
-        });
-    }
-    spawn_and_wait(root).await
-}
-
-/// Web 自举入口 (027/T030): 确保 daemon 存活, 幂等; 无任何 println (FR-034)。
-pub(crate) async fn ensure_daemon(root: &std::path::Path) -> CoreResult<()> {
-    ensure_daemon_ready(root).await.map(|_| ())
-}
-
 async fn start() -> CoreResult<()> {
     let root = crate::commands::project_root();
     ledger::ensure_dirs(&root).map_err(|e| io_err("创建 run/ logs/ 目录失败", e))?;

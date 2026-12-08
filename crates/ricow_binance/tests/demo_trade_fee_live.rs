@@ -19,7 +19,7 @@ use ricow_core::Exchange;
 use rust_decimal::prelude::ToPrimitive;
 
 fn fee_in_range(v: f64, ctx: &str) {
-    assert!(v >= 0.0 && v <= 0.01, "{ctx} 费率异常: {v} (预期 [0, 1%)");
+    assert!((0.0..=0.01).contains(&v), "{ctx} 费率异常: {v} (预期 [0, 1%)");
 }
 
 #[tokio::test]

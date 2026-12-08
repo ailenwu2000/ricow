@@ -43,7 +43,7 @@ pub enum EventKind {
     Started,
     /// 停机 (042): 含原因与累计成交数。
     Stopped,
-    /// 策略置停机标记 (042): Lua fatal/halted = 1, 每进程至多一条。
+    /// 策略置停机标记 (042): is_halted 置位, 每进程至多一条。
     Halted,
     /// 策略停摆 (042): stat_stall_bars 达阈值, 每进程至多一条。
     Stall,
@@ -91,7 +91,7 @@ impl EventKind {
 
 /// 数值展示规整: 去掉 f64 尾差与多余零 (`0.0040000000000000000832667269` → `0.004`)。
 ///
-/// Lua 数字经 f64 带入的尾差对**下单**无碍(引擎按 step/tick 对齐), 但通知是给人看的文本, 必须干净。
+/// 策略数字经 f64 带入的尾差对**下单**无碍(引擎按 step/tick 对齐), 但通知是给人看的文本, 必须干净。
 fn fmt_num(d: &Decimal) -> String {
     d.round_dp(8).normalize().to_string()
 }
@@ -553,7 +553,7 @@ mod tests {
     fn test_config(name: &str) -> StrategyConfig {
         StrategyConfig {
             name: name.into(),
-            strategy_type: "lua".into(),
+            strategy_type: "test".into(),
             enabled: true,
             exchange: "binance".into(),
             params: Default::default(),

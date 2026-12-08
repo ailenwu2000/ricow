@@ -1,6 +1,5 @@
 //! 命令分发: 组合 loader / market / backtest / keys 完成引擎动作。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use std::future::Future;
@@ -15,13 +14,12 @@ use ricow_core::{
 };
 use ricow_strategy::events;
 use ricow_strategy::{
-    is_owned, ConfigValue, Context, Database, DryRunContext, LiveContext, OrderRecord,
+    is_owned, Context, Database, DryRunContext, LiveContext, OrderRecord,
     PnlSnapshotRecord, PnlTracker, PositionRecord, Strategy, StrategyConfig,
 };
 use rust_decimal::Decimal;
 
 use crate::backtest_runner::run_backtest;
-use crate::confirm::create_preview;
 use crate::live::{
     must_refuse_start, orphan_query_refuse_message, orphan_refuse_message, plan_cleanup,
     residual_owned, split_owned, CleanupOutcome, OnceGate,
@@ -2174,65 +2172,6 @@ impl Engine {
         let mut strategy = load_strategy(&config)?;
         Ok(run_backtest(config, initial_balance, klines, strategy.as_mut(), close_at_end))
     }
-
-    /// AI 建策略闭环 (三入口复用): 门禁 → 拉 K 线 → 回测 → 两步确认 preview。
-    ///
-    /// `params` 为策略配置参数 (config_xxx 读取)。返回 (回测报告, preview_id),
-    /// 用户批准后携 token 调 `execute_strategy` 部署。
-    pub async fn create_strategy_preview(
-        &self,
-        db: &Database,
-        exchange: Arc<dyn Exchange>,
-        name: &str,
-        code: &str,
-        pair: &str,
-        params: HashMap<String, ConfigValue>,
-    ) -> CoreResult<(ricow_strategy::BacktestReport, String)> {
-        let config =
-            crate::create_strategy(name, code, pair, params).map_err(CoreError::InvalidArgument)?;
-
-        // 沙箱回测: 90 天 1h K 线。
-        let klines = exchange
-            .get_klines(pair, "1h", 90 * 24)
-            .await
-            .map_err(|e| CoreError::Exchange(e.to_string()))?;
-        if klines.is_empty() {
-            return Err(CoreError::InvalidArgument(format!("no klines for {pair}")));
-        }
-
-        let initial_cash = Decimal::from_f64_retain(
-            ricow_strategy::BacktestParams::resolve(
-                &config,
-                &ricow_strategy::BacktestToml::default(),
-            )
-            .initial_cash,
-        )
-        .ok_or_else(|| CoreError::InvalidArgument("initial_cash 非法".into()))?;
-
-        self.backtest_and_preview(db, config, initial_cash, &klines).await
-    }
-
-    /// 回测 + 生成两步确认 preview (纯逻辑, 与数据源解耦, 可单元测试)。
-    ///
-    /// `initial_cash` 为回测本金 (quote), 由调用方按**唯一权威** `BacktestParams::resolve`
-    /// (三层合并: 内置默认 < TOML `[backtest]` < CLI/显式覆盖) 解析后传入 —— 引擎不自行取值,
-    /// 免得预览报告表头与本金额各算一套 (FR-016 同口径)。
-    pub async fn backtest_and_preview(
-        &self,
-        db: &Database,
-        config: StrategyConfig,
-        initial_cash: Decimal,
-        klines: &[Kline],
-    ) -> CoreResult<(ricow_strategy::BacktestReport, String)> {
-        // 计价资产: 全项目口径 USDT (bStocks 现货 quote 亦为 USDT, 见 specs/backtest.md §十一) ——
-        // 原先硬编码 "USDC" 会让报告打错币种。
-        let balance = Balance { asset: "USDT".into(), free: initial_cash, locked: Decimal::ZERO };
-        let report = self.backtest(config.clone(), balance, klines, false)?;
-
-        let toml_str = config.to_toml().map_err(|e| CoreError::Parse(e.to_string()))?;
-        let preview_id = create_preview(db, "strategy", &toml_str).await?;
-        Ok((report, preview_id))
-    }
 }
 
 impl Default for Engine {
@@ -2246,6 +2185,24 @@ mod tests {
     use super::*;
     use ricow_core::Kline;
     use rust_decimal_macros::dec;
+
+    /// 测试用策略配置 (070: 引擎单测不依赖策略注册表, 直接构造)。
+    fn test_config(name: &str, pair: &str) -> StrategyConfig {
+        let mut cfg = StrategyConfig {
+            name: name.into(),
+            strategy_type: "test".into(),
+            enabled: true,
+            exchange: "binance".into(),
+            params: std::collections::HashMap::new(),
+            dry_run_started_at: None,
+            live_enabled: false,
+            market: "spot".into(),
+            position_mode: "one-way".into(),
+            backtest: None,
+        };
+        cfg.params.insert("pair".into(), ricow_strategy::ConfigValue::String(pair.into()));
+        cfg
+    }
 
     /// 审计 中危 #16 回归用的最小替身交易所: 只覆盖 `funding_income` 一个行为 ——
     /// 按 `fail` 开关返回 Err 或空表, 其余方法一律 `unimplemented!`(本用例不会触达)。
@@ -2405,7 +2362,7 @@ mod tests {
     async fn test_reconcile_pulls_drifted_view_back_to_exchange_truth() {
         let rt = tokio::runtime::Handle::current();
         let exchange: Arc<dyn Exchange> = Arc::new(ReconcileStubExchange { base_free: dec!(2.0) });
-        let config = lua_config("t-reconcile", "ETH");
+        let config = test_config("t-reconcile", "ETH");
         let ctx = LiveContext::new(exchange.clone(), config, rt);
 
         let market = ricow_core::Market {
@@ -2460,64 +2417,6 @@ mod tests {
             Some(dec!(2.0)),
             "对账后本地持仓视图必须等于交易所真实值 (漂移已纠正)"
         );
-    }
-
-    fn make_klines(n: u32) -> Vec<Kline> {
-        (0..n)
-            .map(|i| Kline {
-                open_time: chrono::DateTime::from_timestamp(i as i64 * 3600, 0).unwrap(),
-                open: dec!(3000),
-                high: dec!(3010),
-                low: dec!(2990),
-                close: Decimal::from(3000 + (i % 10)),
-                volume: dec!(100),
-                close_time: chrono::DateTime::from_timestamp(i as i64 * 3600 + 3599, 0).unwrap(),
-            })
-            .collect()
-    }
-
-    fn lua_config(name: &str, pair: &str) -> StrategyConfig {
-        crate::create_strategy(name, "function on_tick(ctx) return {} end", pair, HashMap::new())
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_backtest_and_preview_flow() {
-        let db = Database::open_in_memory().await.expect("open in-memory db");
-        let klines = make_klines(24);
-
-        let (report, preview_id) = Engine::new()
-            .backtest_and_preview(&db, lua_config("t-grid", "ETH"), dec!(100_000), &klines)
-            .await
-            .expect("回测+preview 应成功");
-
-        assert_eq!(report.total_bars, 24);
-        assert_eq!(report.total_trades, 0, "空策略不应有成交");
-        assert!(!preview_id.is_empty());
-
-        // preview payload 可批准消费并还原为策略配置。
-        let token = crate::approve(&db, &preview_id).await.unwrap();
-        let payload = crate::consume(&db, &preview_id, &token).await.unwrap();
-        let restored = StrategyConfig::from_toml(&payload).unwrap();
-        assert_eq!(restored.name, "t-grid");
-        assert_eq!(restored.strategy_type, "lua");
-    }
-
-    /// FR-016 同口径回归: 回测本金必须**用调用方传入值**, 不得再硬编码 100_000
-    /// (否则 `--param cash=<非默认>` 时预览报告表头与实喂本金各说一套)。
-    #[tokio::test]
-    async fn test_backtest_and_preview_uses_given_initial_cash() {
-        let db = Database::open_in_memory().await.expect("open in-memory db");
-        let klines = make_klines(24);
-
-        let (report, _) = Engine::new()
-            .backtest_and_preview(&db, lua_config("t-cash", "ETH"), dec!(50_000), &klines)
-            .await
-            .expect("回测+preview 应成功");
-
-        // 空策略无成交无费用 → 期末现金 = 建仓后现金 = 传入本金。
-        assert_eq!(report.final_cash, dec!(50_000), "期末现金须等于传入本金");
-        assert_eq!(report.base_cash, dec!(50_000), "现金变化基准须等于传入本金");
     }
 
     // ---- 026 T015: 四时点落库 ----
@@ -2777,22 +2676,29 @@ mod tests {
     /// multi_thread: LiveContext.place_order 走 block_in_place 桥接 async。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_live_decision_tick_calls_on_tick_and_submits() {
-        let config = crate::create_strategy(
-            "t-hb",
-            r#"
-            count = 0
-            function on_tick(ctx)
-                if count == 0 then
-                    count = 1
-                    return { { pair = "ETHUSDT", side = "buy", size = 0.01, order_type = "limit", price = 2999 } }
-                end
-                return {}
-            end
-        "#,
-            "ETHUSDT",
-            HashMap::new(),
-        )
-        .unwrap();
+        // 070: 测试用 Rust 策略 (首 tick 产一笔限价买单, 之后静默)。
+        struct OneShotLimitBuy {
+            done: bool,
+        }
+        impl ricow_strategy::Strategy for OneShotLimitBuy {
+            fn on_init(&mut self, _ctx: &mut dyn ricow_strategy::Context) {}
+            fn on_tick(
+                &mut self,
+                _ctx: &mut dyn ricow_strategy::Context,
+            ) -> Vec<ricow_core::OrderRequest> {
+                if self.done {
+                    return Vec::new();
+                }
+                self.done = true;
+                vec![ricow_core::OrderRequest::new_limit(
+                    "ETHUSDT",
+                    ricow_core::OrderSide::Buy,
+                    dec!(2999),
+                    dec!(0.01),
+                )]
+            }
+        }
+        let config = test_config("t-hb", "ETHUSDT");
         let ex = Arc::new(RecordingExchange(std::sync::Mutex::default()));
         let market = Market {
             symbol: "ETHUSDT".into(),
@@ -2818,12 +2724,12 @@ mod tests {
                 vec![ricow_core::PriceLevel { price: dec!(3000.5), size: dec!(10) }],
             ),
         );
-        let mut strategy = load_strategy(&config).unwrap();
+        let mut strategy = OneShotLimitBuy { done: false };
         let mut outcome = RunOutcome::default();
 
         live_decision_tick(
             &mut ctx,
-            &mut *strategy,
+            &mut strategy,
             &mut outcome,
             None,
             "t-hb",

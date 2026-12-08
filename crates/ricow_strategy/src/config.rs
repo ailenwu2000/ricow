@@ -193,7 +193,7 @@ pub struct BacktestToml {
     pub fee_maker_bps: Option<f64>,
     pub fee_taker_bps: Option<f64>,
     /// 单边费率 (0.001 = 0.1%/边): 策略 sizing 读取的费率假设 (回测配置项,
-    /// 实盘由交易所实际费率覆盖)。None = 不写回, 策略 Lua 用自身兜底默认。
+    /// 实盘由交易所实际费率覆盖)。None = 不写回, 策略用自身兜底默认。
     pub fee_side: Option<f64>,
     /// 单笔最小名义 (USDT): 策略防碎单阈值 (回测配置项, 实盘由 exchangeInfo 覆盖)。
     pub min_notional: Option<f64>,
@@ -384,6 +384,36 @@ impl BacktestParams {
             }
         }
     }
+}
+
+/// 引擎通道键: 通用配置(`pair`/`interval`) + `[backtest]` resolve 通道的引擎级参数
+/// (`leverage` 等)。它们由 CLI 按名写回 params 池(apply_backtest_cli)、引擎按名读取, 策略也可读
+/// (如展示引擎实际杠杆) —— 语义是**引擎/CLI 配置**, 不是策略参数, 故不进架构守卫黑名单, 也不要求
+/// manifest 声明(声明反而与 CLI flag 重复)。032 审核口径。
+/// 061 追加: `universe` = CLI 组合回测分流的多标的列表(路由配置, CLI 按名读取拆 pair);
+/// `earn_supported_assets` = 回测理财支持资产白名单(引擎 earn_* 降级按名读取, 模拟端能力)。
+/// 追加: `fee_side`/`min_notional` = 回测配置项(单边费率/单笔最小名义), 与 `fee_maker_bps` 同族;
+/// 实盘由交易所实际值覆盖。语义是引擎/CLI 配置, 不是策略参数, 不进 manifest [[params]]。
+pub fn is_engine_channel_key(k: &str) -> bool {
+    matches!(
+        k,
+        "pair"
+            | "script"
+            | "interval"
+            | "leverage"
+            | "max_leverage"
+            | "mmr_pct"
+            | "margin_mode"
+            | "universe"
+            | "earn_supported_assets"
+            | "funding_rate_8h"
+            | "fee_maker_bps"
+            | "fee_taker_bps"
+            | "slippage_bps"
+            | "initial_cash"
+            | "fee_side"
+            | "min_notional"
+    )
 }
 
 #[cfg(test)]
@@ -594,7 +624,7 @@ exchange = "binance"
 
     #[test]
     fn test_resolve_fee_side_min_notional_layers() {
-        // 两键无内置魔法默认: 未声明 = None (策略 Lua 自身兜底生效)。
+        // 两键无内置魔法默认: 未声明 = None (策略自身兜底生效)。
         let p = BacktestParams::resolve(&spot_cfg(), &BacktestToml::default());
         assert_eq!(p.fee_side, None);
         assert_eq!(p.min_notional, None);

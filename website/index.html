@@ -33,8 +33,8 @@
   <div class="card">
     <p style="margin:0 0 10px"><strong>Pure local CLI.</strong> No cloud, no telemetry, no auto-update. Your keys and your data never leave your machine.</p>
     <ul style="margin:0">
-      <li><strong>One binary</strong> — <code>ricow</code>, built from a 5-crate Rust workspace.</li>
-      <li><strong>Strategies in Lua</strong>, sandboxed (no <code>os</code>/<code>io</code>/<code>require</code>/<code>loadstring</code>/<code>pcall</code>, 1M instructions per tick, 64&nbsp;MB memory).</li>
+      <li><strong>One binary</strong> — <code>ricow</code>, built from a 6-crate Rust workspace.</li>
+      <li><strong>Strategies are native Rust</strong>, compiled into the binary — no script layer, no sandbox; each ships a machine-readable manifest (bilingual metadata + grouped param schema).</li>
       <li><strong>One config file</strong>: <code>ricow.toml</code> (plaintext, never committed; <code>0600</code> on Unix, current-user ACL on Windows).</li>
       <li><strong>Four run modes</strong>: backtest → Dry Run → demo (Binance testnet, real orders) → live (real money).</li>
     </ul>
@@ -56,7 +56,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
   <table>
     <thead><tr><th>Mode</th><th>Command</th><th>Capital</th><th>Prerequisites</th></tr></thead>
     <tbody>
-      <tr><td>Backtest</td><td><code>ricow backtest --strategy linear_position_grid --pair ETHUSDT --days 30</code></td><td>none</td><td>zero config</td></tr>
+      <tr><td>Backtest</td><td><code>ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --param start_price=84.35</code></td><td>none</td><td>zero config</td></tr>
       <tr><td>Dry Run (local virtual matching)</td><td><code>ricow start &lt;name&gt;</code></td><td>none</td><td>zero config</td></tr>
       <tr><td>demo (Binance testnet, real orders)</td><td><code>ricow start &lt;name&gt; --demo</code></td><td>simulated</td><td><code>[exchange].demo_*</code></td></tr>
       <tr><td>Live (mainnet, real money)</td><td><code>live_enabled = true</code> + <code>ricow start &lt;name&gt; --live --accept-risk</code></td><td>real</td><td><code>[exchange].binance_*</code> + first-use risk acknowledgement + Dry Run duration gate</td></tr>
@@ -66,22 +66,20 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
 </section>
 
 <section>
-  <h2>Writing your own strategy</h2>
-  <p>Strategies are Lua scripts driven by a small engine API (<code>ctx</code>, <code>exec.*</code>). The guided path compiles and backtests before anything touches your disk:</p>
-<pre><code>ricow create --name my_strategy --pair ETHUSDT --script my_strategy.lua   # compile gate + real-K-line sandbox backtest
-ricow approve                                                             # you type the confirmation in your terminal
-ricow deploy &lt;preview_id&gt; --token &lt;token&gt;                                 # lands in strategies/</code></pre>
-  <p class="note">Built-in strategy: <code>strategies/spot/linear_position_grid.lua</code> (linear position grid) — read it as a starting point.
-  Full API reference: <a href="https://github.com/ailenwu2000/ricow/blob/main/specs/lua-api.md">specs/lua-api.md</a>.</p>
+  <h2>Strategies</h2>
+  <p>Strategies are Rust types implementing the <code>Strategy</code> trait, registered in the built-in <code>ricow_strategies</code> crate and compiled into the binary. Run one directly, or hand-write an instance TOML for the daemon:</p>
+<pre><code>ricow run shannon_neutral_grid_futures --pair SOLUSDT --param start_price=84.35   # direct run (Dry Run)
+ricow start &lt;name&gt;    # daemon-managed instance ($RICOW_ROOT/strategies/&lt;name&gt;.toml)</code></pre>
+  <p class="note">Built-in: <code>shannon_neutral_grid_futures</code> (USDT-M futures neutral Shannon grid — virtual 1:1 ledger, two-sided spacing grid, direction-flag spacing widening, cross-margin liquidation model).
+  The library API is the single contract for strategy authors and UI developers: <a href="https://github.com/ailenwu2000/ricow/blob/main/specs/strategy-api.md">specs/strategy-api.md</a>.</p>
 </section>
 
 <section>
   <h2>Safety model</h2>
   <ul>
     <li><strong>Keys stay local.</strong> One <code>ricow.toml</code> on your machine (<code>0600</code> on Unix / current-user ACL on Windows, git-ignored). The tool never writes keys for you and never sends them anywhere.</li>
-    <li><strong>Live trading is gated.</strong> A strategy must declare <code>live_enabled = true</code>; the CLI requires <code>--live --accept-risk</code>, a first-use risk acknowledgement, and a minimum Dry Run duration before it will go live.</li>
-    <li><strong>Write actions are human-only.</strong> Confirmation phrases (deploy / go live / risk ack / stop) are only accepted when <em>typed by you</em>: the assistant can register a pending action, but the phrase is checked against your keystrokes in the same interactive session — anything fed through pipes, scripts, or tool calls is rejected.</li>
-    <li><strong>The assistant never gets write tools.</strong> It can answer questions, run backtests, and read the docs; deploying, starting, or stopping anything takes a pending action <em>plus</em> a phrase you type yourself.</li>
+    <li><strong>Live trading is gated.</strong> The instance TOML must declare <code>live_enabled = true</code>; the CLI requires <code>--live --accept-risk</code>, a first-use risk acknowledgement, and a minimum Dry Run duration before it will go live — and the gates run again inside the child process (double insurance).</li>
+    <li><strong>Dangerous actions are human-only.</strong> Confirmation phrases (go live <code>确认实盘 &lt;name&gt;</code> on every live start; stop-everything <code>确认停止全部</code> / <code>确认停止全部并平仓</code>) are only accepted when <em>typed by you</em> in an interactive terminal — anything fed through pipes or scripts is rejected, and a bare <code>y</code>/<code>yes</code>/Enter never counts.</li>
   </ul>
 </section>
 
@@ -104,7 +102,7 @@ ricow deploy &lt;preview_id&gt; --token &lt;token&gt;                           
   <div class="grid">
     <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/README.md">README (English)</a><br><span class="note">build, config, run modes, network</span></div>
     <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/README_zh.md">README(中文)</a><br><span class="note">构建 / 配置 / 四档运行 / 网络</span></div>
-    <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/specs/lua-api.md">Strategy API (Lua)</a><br><span class="note">ctx / exec.* / 执行模式</span></div>
+    <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/specs/strategy-api.md">Strategy API (Rust)</a><br><span class="note">Strategy trait / manifest / resolver / engine contract</span></div>
     <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/CONTRIBUTING.md">Contributing</a><br><span class="note">build, test discipline, PR flow</span></div>
   </div>
   <p class="note" style="margin-top:12px">Bugs and questions: <a href="https://github.com/ailenwu2000/ricow/issues">GitHub Issues</a>.

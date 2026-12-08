@@ -7,35 +7,25 @@ macro_rules! line {
     }};
 }
 
-pub mod agentkit;
-pub mod ai;
 pub mod align; // 038 P1-E: 实盘/回测对齐工具(只读)
-pub mod approve;
 pub mod backtest;
-pub mod chat;
 pub mod config_file;
-pub mod create;
 pub mod ctrl;
 pub mod daemon;
 pub mod db;
-pub mod deploy;
 pub mod exposure;
 pub mod instances;
 pub mod logs;
 pub mod market;
-pub mod new;
-pub mod onboard;
 pub mod optimize;
 pub mod pairs;
 pub mod run;
-pub mod templates;
-pub mod web;
 
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 
 use ricow_core::{CoreError, CoreResult};
-use ricow_strategy::{ConfigValue, StrategyConfig};
+use ricow_strategy::StrategyConfig;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
@@ -376,151 +366,9 @@ pub(crate) fn read_strategy_config_in(
     StrategyConfig::from_toml(&text).ok()
 }
 
-/// 写文件类动作的策略名门禁(防目录穿越): 收敛到 `ricow_strategy::validate_strategy_name()`
-/// 白名单(`[A-Za-z0-9_-]`、≤24 字符; 审计 安全-12 —— 三份黑名单只留这一份权威实现)。
-///
-/// 与 `ai::tools::safe_strategy_name` / `web::logs::log_path_of` 同口径 —— 它们在工具与
-/// 端点入口校验, 这一个在**宿主内核**再校验一次(写盘/删除路径的最后一道, 不依赖上游是否校验过)。
-fn safe_strategy_file_stem(name: &str) -> CoreResult<()> {
-    ricow_strategy::validate_strategy_name(name)
-        .map_err(|e| CoreError::InvalidArgument(format!("策略名非法: {e}")))
-}
-
-/// 参数值渲染(回执用): 字符串原样, 数值/布尔按字面。
-fn render_config_value(v: &ConfigValue) -> String {
-    if let Some(s) = v.as_str() {
-        return s.to_string();
-    }
-    if let Some(f) = v.as_f64() {
-        return f.to_string();
-    }
-    if let Some(i) = v.as_i64() {
-        return i.to_string();
-    }
-    if let Some(b) = v.as_bool() {
-        return b.to_string();
-    }
-    "(未知类型)".into()
-}
-
-/// 改策略参数并落盘(023 FR-024/FR-025): 读 TOML → 合并 `[strategy.params]` → 时间戳备份 → 写回。
-///
-/// - **只动 `params`**: 顶层 `enabled` / `live_enabled` / `market` / `position_mode` 等原样保留 ——
-///   实盘开关由实盘门禁管辖, 不让"改参数"顺手把它打开;
-/// - 写前留同目录 `{name}.toml.<时间戳>.bak`(重写会丢注释, 留一份可回溯);
-/// - 返回逐键差异 `(键, "改前 → 改后")`, 找不到旧值记 `<未设置>`;
-/// - 前置校验全在写之前完成(名字/非空/可读/可解析), 任一失败即返回 `Err` 且**不落盘**。
-pub(crate) fn update_strategy_params_in(
-    root: &std::path::Path,
-    name: &str,
-    updates: &[(String, ConfigValue)],
-) -> CoreResult<Vec<(String, String)>> {
-    safe_strategy_file_stem(name)?;
-    if updates.is_empty() {
-        return Err(CoreError::InvalidArgument("没有需要修改的参数".into()));
-    }
-    let dir = root.join("strategies");
-    let path = dir.join(format!("{name}.toml"));
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| CoreError::InvalidArgument(format!("读取策略 {name} 失败: {e}")))?;
-    let mut config = StrategyConfig::from_toml(&text)
-        .map_err(|e| CoreError::InvalidArgument(format!("策略 {name} TOML 解析失败: {e}")))?;
-
-    let mut diffs = Vec::with_capacity(updates.len());
-    for (k, v) in updates {
-        let before =
-            config.params.get(k).map(render_config_value).unwrap_or_else(|| "<未设置>".to_string());
-        config.params.insert(k.clone(), v.clone());
-        diffs.push((k.clone(), format!("{before} → {}", render_config_value(v))));
-    }
-
-    let backup = dir.join(format!("{name}.toml.{}.bak", chrono::Utc::now().format("%Y%m%d%H%M%S")));
-    std::fs::copy(&path, &backup)
-        .map_err(|e| CoreError::Exchange(format!("备份 {} 失败: {e}", backup.display())))?;
-
-    let toml_str =
-        config.to_toml().map_err(|e| CoreError::Parse(format!("策略 TOML 序列化失败: {e}")))?;
-    std::fs::write(&path, toml_str)
-        .map_err(|e| CoreError::Exchange(format!("写 {} 失败: {e}", path.display())))?;
-    Ok(diffs)
-}
-
-/// 删除一个策略时要处理的**候选文件**(不保证存在)。
-///
-/// 031 FR-006 起策略源码落在**市场子目录**(`strategies/{market}/{name}.lua`, 见
-/// `ricow_engine::write_strategy_files`), 而 023 FR-024 的删除最初只认根目录 —— 两者一叠加,
-/// "删除策略"就**删不掉脚本**: 实例 TOML 没了、脚本还在, 策略仍在列表里(加载路径照样扫到它)。
-/// 这里以**名字**圈定全部可能位置, 把两条入口(CLI/AI 对话 与 Web UI)统一到同一份判据:
-///
-/// - `strategies/{name}.toml` —— 实例 TOML(留根, 向后兼容);
-/// - `strategies/{name}.lua` —— 031 之前的旧布局, 兼容老工作区;
-/// - `strategies/{spot,futures}/{name}.lua` —— 脚本;
-/// - `strategies/{spot,futures}/{name}.toml` —— 清单(可选, 裸脚本没有);
-/// - 上述目录里该 name 的 `*.bak` —— 覆盖保存留下的备份。
-///
-/// `.bak` 的前缀判定用 `{name}.`(**带点**): 否则删 `grid` 会顺手删掉 `grid_futures.lua.<ts>.bak`,
-/// 而备份是用户唯一的回退手段。目录不存在就整体跳过(不产出"注定不存在"的目标)。
-pub(crate) fn strategy_file_candidates(
-    root: &std::path::Path,
-    name: &str,
-) -> Vec<std::path::PathBuf> {
-    let dir = root.join("strategies");
-    let prefix = format!("{name}.");
-    let mut out = vec![dir.join(format!("{name}.toml")), dir.join(format!("{name}.lua"))];
-    let mut dirs: Vec<std::path::PathBuf> = vec![dir.clone()];
-    for market in ["spot", "futures"] {
-        dirs.push(dir.join(market));
-    }
-    for (i, d) in dirs.iter().enumerate() {
-        let Ok(rd) = std::fs::read_dir(d) else {
-            continue;
-        };
-        if i > 0 {
-            // 市场目录里才有清单(脚本已在上面的基础候选里按目录枚举)。
-            out.push(d.join(format!("{name}.lua")));
-            out.push(d.join(format!("{name}.toml")));
-        }
-        for e in rd.flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            if fname.ends_with(".bak") && fname.starts_with(&prefix) {
-                out.push(d.join(fname));
-            }
-        }
-    }
-    out
-}
-
-/// 删除策略文件(023 FR-024): 删该策略在磁盘上的**全部文件**(位置见
-/// [`strategy_file_candidates`]), 只删存在的。
-///
-/// **不动 `logs/`**: 停机与成交留痕要保留, 供事后追溯。返回被删文件的文件名列表。
-/// 前置校验全在删除之前完成(名字格式 / 至少命中一个文件), 避免"删了一半才发现名字非法"。
-pub(crate) fn delete_strategy_files_in(
-    root: &std::path::Path,
-    name: &str,
-) -> CoreResult<Vec<String>> {
-    safe_strategy_file_stem(name)?;
-    let candidates = strategy_file_candidates(root, name);
-    let existing: Vec<&std::path::PathBuf> = candidates.iter().filter(|p| p.is_file()).collect();
-    if existing.is_empty() {
-        return Err(CoreError::InvalidArgument(format!("策略 {name} 不存在(没有找到 .toml/.lua)")));
-    }
-    let mut removed = Vec::with_capacity(existing.len());
-    for p in &existing {
-        std::fs::remove_file(p)
-            .map_err(|e| CoreError::Exchange(format!("删除 {} 失败: {e}", p.display())))?;
-        removed.push(p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-    }
-    removed.sort();
-    // 同名文件出现在多个位置(旧布局残留)时回执只列一次, 免得用户以为删了两份。
-    removed.dedup();
-    Ok(removed)
-}
-
 /// 是否为**明确确认**(裸 y/yes/ok/n/no/空 一律不算; 必须逐字等于 expected)。019 T026/T030 共用。
 ///
-/// **仅终端渠道**(`approve.rs` / `run.rs` / `ctrl.rs`)在用; 对话渠道用当前语言的口语词,
-/// 见 [`crate::ai::confirm::is_simple_confirmation`](023 决策 D1/D2)。
+/// **仅终端渠道**(`run.rs` / `ctrl.rs`)在用。
 pub(crate) fn is_explicit_confirmation(input: &str, expected: &str) -> bool {
     let t = input.trim();
     if t.is_empty() {
@@ -532,19 +380,14 @@ pub(crate) fn is_explicit_confirmation(input: &str, expected: &str) -> bool {
     t == expected
 }
 
-/// 是否显式放弃(标记拒绝 / 中止操作)。
-pub(crate) fn is_explicit_rejection(input: &str) -> bool {
-    matches!(input.trim().to_ascii_lowercase().as_str(), "拒绝" | "reject")
-}
-
 /// 交互式**明确短语**确认: 打印上下文 → 读一行 → 逐字匹配。
 ///
 /// 不匹配(空输入 / EOF / 裸 y / 错字) → `Err`, 且**零副作用**(调用方不得在此之前产生任何动作)。
 /// 确认动作必须来自**交互终端** (019 spec §七 R2): stdin 不是终端即拒绝。
 ///
 /// 为什么必须是**结构性**门禁: 逐字短语的语义是"用户本人在自己的终端知情确认"。
-/// 若 stdin 可以是管道/重定向(脚本、`echo … | ricow approve`、AI agent 的工具调用),
-/// 任何程序都能把短语喂进来 —— 于是"人工确认"退化成"格式正确的输入", 门禁形同虚设。
+/// 若 stdin 可以是管道/重定向(脚本喂入), 任何程序都能把短语喂进来 ——
+/// 于是"人工确认"退化成"格式正确的输入", 门禁形同虚设。
 /// 拆成接受 bool 的纯函数, 便于单测两条分支。
 pub(crate) fn require_interactive_terminal(is_terminal: bool) -> ricow_core::CoreResult<()> {
     if is_terminal {
@@ -579,7 +422,7 @@ pub(crate) fn deployed_strategy_names() -> Vec<String> {
     deployed_strategy_names_in(&project_root())
 }
 
-/// 同 [`deployed_strategy_names`], 但显式指定数据目录(Web 端点按请求的 root 取, 测试可注入)。
+/// 同 [`deployed_strategy_names`], 但显式指定数据目录 (测试可注入)。
 pub(crate) fn deployed_strategy_names_in(root: &std::path::Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root.join("strategies")) else {
         return Vec::new();
@@ -599,55 +442,35 @@ pub(crate) fn deployed_strategy_names_in(root: &std::path::Path) -> Vec<String> 
     names
 }
 
-/// 确保策略目录存在 (运行时生成), 返回目录路径。
-pub(crate) fn ensure_strategies_dir() -> CoreResult<std::path::PathBuf> {
-    ensure_strategies_dir_in(&project_root())
-}
-
-/// 同 [ensure_strategies_dir], 但显式指定数据目录(AI 会话/测试用)。
-pub(crate) fn ensure_strategies_dir_in(root: &std::path::Path) -> CoreResult<std::path::PathBuf> {
-    let dir = root.join("strategies");
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        CoreError::InvalidArgument(format!("创建策略目录 {} 失败: {e}", dir.display()))
-    })?;
-    Ok(dir)
-}
-
-/// 内置脚本 Lua 化: strategy_type 命中内置策略 id 且无 script 参数时, 注入
-/// 对应脚本内容 (编译期嵌入, 见 `strategies::catalog`), type 改 "lua"。
-/// 非内置 id / 已有 script(用户 lua 策略)原样返回。
+/// 内置策略回填: strategy_type 命中 `ricow_strategies` 注册表时按 manifest 回填策略级配置。
+/// 非内置 id 原样返回(loader 装载时报未知策略错误)。
 ///
-/// 032 (审核 S1/M4): 命中内置时同时按清单回填策略级配置 —— `market`、
+/// 032 (审核 S1/M4): 命中内置时同时按清单回填 —— `market`、
 /// `position_mode`(清单声明时)、`[backtest].leverage`(清单 `default_leverage`
 /// 且用户未显式给杠杆时)。回填必须发生在 `apply_backtest_cli` 的杠杆校验之前,
 /// 否则 futures 直跑会因缺 leverage 而报错。
 ///
 /// 032 复审 (根因 B 参数可见性): 回填后遍历清单 `[[params]]`, 声明了 `default`
 /// 且用户未显式给的键 → 注入生效 params —— 报告"测试参数"/params.json 因此回显
-/// **全部生效值**(间距/偏移/费率等不再沉默走 Lua 兜底)。通用遍历清单数据,
+/// **全部生效值**(间距/偏移/费率等不再沉默走策略兜底)。通用遍历清单数据,
 /// 不硬编码任何策略参数名(架构铁律: 参数键是数据不是代码)。
-pub(crate) fn resolve_builtin_script(mut config: StrategyConfig) -> CoreResult<StrategyConfig> {
-    let Some(entry) = crate::strategies::catalog::find(&config.strategy_type) else {
-        // 命中不了 catalog: 若该 id 在扫描期有清单但被跳过(market 不一致 / 占用内置 id /
-        // 缺同名 .lua), 如实报错而非静默放行 —— 否则用户只看到"unsupported strategy type"。
-        if let Some(problem) = crate::strategies::catalog::problem_for(&config.strategy_type) {
-            return Err(CoreError::InvalidArgument(format!(
-                "策略 {} 无法加载: {problem}",
-                config.strategy_type
-            )));
-        }
-        return Ok(config); // 非内置名
-    };
-    if config.get_str("script").is_some() {
-        return Ok(config); // 已有 script(用户 lua 策略)
+pub(crate) fn resolve_builtin(mut config: StrategyConfig) -> CoreResult<StrategyConfig> {
+    // 070: Rust 内置策略命中注册表 → 按 manifest 回填, type 保持 id
+    // (loader 经进程装配的 StrategyResolver 路由到工厂)。
+    if let Some(def) = ricow_strategies::find(&config.strategy_type) {
+        let manifest = (def.manifest)();
+        apply_manifest_defaults(&mut config, &manifest);
     }
-    config.params.insert("script".into(), ConfigValue::String(entry.code));
-    config.strategy_type = "lua".into();
-    // ---- 清单回填 (032) ----
-    let manifest = entry.manifest;
-    config.market = manifest.market;
-    if let Some(pm) = manifest.position_mode {
-        config.position_mode = pm;
+    Ok(config)
+}
+
+/// 按清单回填策略级配置 (032/045/070 共用): `market`、`position_mode`(声明时)、`default_leverage`(用户未显式给杠杆时)、
+/// `[backtest]` 逐字段合并(只填未声明键, 用户/CLI 显式值优先)、`[[params]]` 默认值注入。
+/// 通用遍历清单数据, 不硬编码策略参数名(架构铁律)。
+fn apply_manifest_defaults(config: &mut StrategyConfig, manifest: &ricow_strategies::StrategyManifest) {
+    config.market = manifest.market.clone();
+    if let Some(pm) = &manifest.position_mode {
+        config.position_mode = pm.clone();
     }
     if let Some(lev) = manifest.default_leverage {
         let bt = config.backtest.get_or_insert_with(Default::default);
@@ -655,9 +478,7 @@ pub(crate) fn resolve_builtin_script(mut config: StrategyConfig) -> CoreResult<S
             bt.leverage = Some(lev);
         }
     }
-    // 清单 [backtest] 段 (045): 策略 TOML 的引擎级持久默认 (margin_mode 等) 必须生效。
-    // 合并语义 = 清单只填 config 未声明的键 (用户/CLI 显式值优先), 杠杆回填已在上面处理。
-    if let Some(bt) = manifest.backtest {
+    if let Some(bt) = &manifest.backtest {
         let cfg_bt = config.backtest.get_or_insert_with(Default::default);
         if cfg_bt.fee_maker_bps.is_none() {
             cfg_bt.fee_maker_bps = bt.fee_maker_bps;
@@ -684,7 +505,7 @@ pub(crate) fn resolve_builtin_script(mut config: StrategyConfig) -> CoreResult<S
             cfg_bt.funding_rate_8h = bt.funding_rate_8h;
         }
         if cfg_bt.margin_mode.is_none() {
-            cfg_bt.margin_mode = bt.margin_mode;
+            cfg_bt.margin_mode = bt.margin_mode.clone();
         }
         if cfg_bt.fee_side.is_none() {
             cfg_bt.fee_side = bt.fee_side;
@@ -693,53 +514,25 @@ pub(crate) fn resolve_builtin_script(mut config: StrategyConfig) -> CoreResult<S
             cfg_bt.min_notional = bt.min_notional;
         }
     }
-    // ---- 清单默认值注入 (032 复审 B) ----
-    for p in &manifest.params {
-        if let Some(dflt) = &p.default {
-            config.params.entry(p.key.clone()).or_insert_with(|| dflt.clone());
+    for prm in &manifest.params {
+        if let Some(dflt) = &prm.default {
+            config.params.entry(prm.key.clone()).or_insert_with(|| dflt.clone());
         }
     }
-    Ok(config)
 }
 
-/// 从策略目录加载已部署策略 TOML。
-///
-/// lua 策略: `params.script_path` 存在则读文件内容填入 `script` (相对 dir 或绝对路径);
-/// 无 `script_path` 才用内嵌 `script` (旧 create_strategy 部署兼容); 两者皆无报错。
-/// 内置名 type (如 shannon_spot_grid) 经 `resolve_builtin_script` Lua 化。
+/// 从策略目录加载实例配置 TOML (070: 实例配置仍落 `strategies/{name}.toml`,
+/// 策略实现本体在 `ricow_strategies` 注册表)。内置 type 经 `resolve_builtin` 回填清单默认。
 pub(crate) fn load_strategy_toml(dir: &std::path::Path, name: &str) -> CoreResult<StrategyConfig> {
     let path = dir.join(format!("{name}.toml"));
     let content = std::fs::read_to_string(&path)
         .map_err(|e| CoreError::InvalidArgument(format!("读取策略 {name} 失败: {e}")))?;
-    let mut config = StrategyConfig::from_toml(&content)
+    let config = StrategyConfig::from_toml(&content)
         .map_err(|e| CoreError::InvalidArgument(format!("策略 {name} TOML 解析失败: {e}")))?;
     if !config.enabled {
         return Err(CoreError::InvalidArgument(format!("策略 {name} 未启用 (enabled=false)")));
     }
-    if config.strategy_type == "lua" && config.get_str("script").is_none() {
-        match config.get_str("script_path") {
-            Some(p) => {
-                let script_path = if std::path::Path::new(p).is_absolute() {
-                    std::path::PathBuf::from(p)
-                } else {
-                    dir.join(p)
-                };
-                let code = std::fs::read_to_string(&script_path).map_err(|e| {
-                    CoreError::InvalidArgument(format!(
-                        "读取策略 {name} 脚本 {} 失败: {e}",
-                        script_path.display()
-                    ))
-                })?;
-                config.params.insert("script".into(), ConfigValue::String(code));
-            }
-            None => {
-                return Err(CoreError::InvalidArgument(format!(
-                    "lua 策略 {name} 需要 script 或 script_path 参数"
-                )))
-            }
-        }
-    }
-    resolve_builtin_script(config)
+    resolve_builtin(config)
 }
 
 #[cfg(test)]
@@ -793,7 +586,7 @@ mod tests {
         });
         // RICOW_DB 单独覆盖优先 —— 用**纯函数**断言, 不经进程 env。
         // 教训 (2026-10-03): 此前此处直接 `set_var("RICOW_DB", ...)`, 而 `db_path_in` 会读
-        // 该 env → 并行的其它测试 (用显式 root 的 ai::tools 等) 被静默重定向到同一个库,
+        // 该 env → 并行的其它用显式 root 的测试被静默重定向到同一个库,
         // 全量并行跑时偶发 `database is locked`。改为测纯函数即消除该污染。
         assert_eq!(
             db_path_with(None, std::path::Path::new("/tmp/ricow-root-test")),
@@ -860,46 +653,16 @@ mod tests {
     }
 
     #[test]
-    fn test_ensure_strategies_dir_creates() {
-        with_ricow_root("/tmp/ricow-root-ensure-test", || {
-            let dir = ensure_strategies_dir().expect("should create");
-            assert!(dir.is_dir());
-            std::fs::remove_dir_all(&dir).ok();
-        });
-    }
-
-    #[test]
-    fn test_resolve_builtin_script_injects_lua() {
-        // 内置名无 script → 注入脚本内容, type 改 lua。
-        let mut params = HashMap::new();
-        params.insert("pair".into(), ConfigValue::String("ETH".into()));
-        let config = StrategyConfig {
-            name: "t".into(),
-            strategy_type: "linear_position_grid".into(),
-            enabled: true,
-            exchange: "binance".into(),
-            params,
-            dry_run_started_at: None,
-            live_enabled: false,
-            market: "spot".into(),
-            position_mode: "one-way".into(),
-            backtest: None,
-        };
-        let resolved = resolve_builtin_script(config).unwrap();
-        assert_eq!(resolved.strategy_type, "lua");
-        assert!(resolved.get_str("script").unwrap().contains("on_tick"));
-    }
-
-    #[test]
-    fn test_resolve_builtin_script_injects_manifest_defaults() {
+    fn test_resolve_builtin_injects_manifest_defaults() {
+        use ricow_strategy::ConfigValue;
         // 032 复审 B: 清单 [[params]] 声明 default 且用户未显式给的键 → 注入生效 params
         // (报告"测试参数"/params.json 全量可见); 用户显式值不被覆盖; 必填无 default 不注入。
         let mut params = HashMap::new();
-        params.insert("pair".into(), ConfigValue::String("ETHUSDT".into()));
+        params.insert("pair".into(), ConfigValue::String("SOLUSDT".into()));
         params.insert("atr_mult".into(), ConfigValue::Float(2.0));
         let config = StrategyConfig {
             name: "t".into(),
-            strategy_type: "shannon_grid_futures".into(),
+            strategy_type: "neutral_grid_futures".into(),
             enabled: true,
             exchange: "binance".into(),
             params,
@@ -909,7 +672,10 @@ mod tests {
             position_mode: "one-way".into(),
             backtest: None,
         };
-        let resolved = resolve_builtin_script(config).unwrap();
+        let resolved = resolve_builtin(config).unwrap();
+        // 070: type 保持注册表 id (loader 经 resolver 路由)。
+        assert_eq!(resolved.strategy_type, "neutral_grid_futures");
+        assert!(resolved.get_str("script").is_none(), "不再注入 script 参数");
         // 声明了 default 的键被注入(f64 / string 两类)
         assert_eq!(
             resolved.params.get("min_spacing_pct").and_then(|v| v.as_f64()),
@@ -919,22 +685,22 @@ mod tests {
         assert_eq!(resolved.params.get("interval").and_then(|v| v.as_str()), Some("1h"));
         // 用户显式值不被覆盖
         assert_eq!(resolved.params.get("atr_mult").and_then(|v| v.as_f64()), Some(2.0));
-        // 必填且无默认值的键(pair / start_price)不注入
-        assert_eq!(resolved.params.get("pair").and_then(|v| v.as_str()), Some("ETHUSDT"));
-        assert!(!resolved.params.contains_key("start_price"), "必填无默认不注入");
+        // 必填且无默认值的键(pair)不注入; start_price 已从清单删除, 不得复活
+        assert_eq!(resolved.params.get("pair").and_then(|v| v.as_str()), Some("SOLUSDT"));
+        assert!(!resolved.params.contains_key("start_price"), "start_price 已删除, 不应出现");
         // market/position_mode/杠杆回填不受注入影响
         assert_eq!(resolved.market, "futures");
-        assert_eq!(resolved.position_mode, "hedge");
+        assert_eq!(resolved.position_mode, "one-way");
         let bt = resolved.backtest.unwrap();
-        assert_eq!(bt.leverage, Some(2.0), "default_leverage 应回填 [backtest].leverage");
-        // `fee_side`/`min_notional` 不再是 [[params]] 清单参数: 逐字段合并进生效 [backtest] 段。
+        assert_eq!(bt.leverage, Some(10.0), "default_leverage 应回填 [backtest].leverage");
+        // `fee_side`/`min_notional` 不是 [[params]] 清单参数: 逐字段合并进生效 [backtest] 段。
         assert_eq!(bt.fee_side, Some(0.0005), "清单 [backtest].fee_side 应合并进生效配置");
         assert_eq!(bt.min_notional, Some(5.0), "清单 [backtest].min_notional 应合并进生效配置");
     }
 
     #[test]
-    fn test_resolve_builtin_script_skips_non_builtin_and_scripted() {
-        // 非内置名原样; 已有 script 的 lua 策略不动。
+    fn test_resolve_builtin_skips_non_builtin() {
+        // 非注册表 id 原样返回。
         let config = StrategyConfig {
             name: "t".into(),
             strategy_type: "custom".into(),
@@ -947,229 +713,14 @@ mod tests {
             position_mode: "one-way".into(),
             backtest: None,
         };
-        assert_eq!(resolve_builtin_script(config).unwrap().strategy_type, "custom");
-
-        let mut params = HashMap::new();
-        params.insert(
-            "script".into(),
-            ConfigValue::String("function on_tick(ctx) return {} end".into()),
-        );
-        let config = StrategyConfig {
-            name: "t".into(),
-            strategy_type: "lua".into(),
-            enabled: true,
-            exchange: "binance".into(),
-            params,
-            dry_run_started_at: None,
-            live_enabled: false,
-            market: "spot".into(),
-            position_mode: "one-way".into(),
-            backtest: None,
-        };
-        let resolved = resolve_builtin_script(config).unwrap();
-        assert_eq!(resolved.strategy_type, "lua");
-        assert!(resolved.get_str("script").unwrap().contains("on_tick"));
+        assert_eq!(resolve_builtin(config).unwrap().strategy_type, "custom");
     }
 
-    #[test]
-    fn test_load_toml_with_script_path() {
-        let dir = std::env::temp_dir().join(format!("ricow-mod-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("demo.lua"), "function on_tick(ctx) return {} end").unwrap();
-        std::fs::write(
-            dir.join("demo.toml"),
-            r#"
-[strategy]
-name = "demo"
-type = "lua"
-enabled = true
-exchange = "binance"
 
-[strategy.params]
-pair = "ETH"
-script_path = "demo.lua"
-"#,
-        )
-        .unwrap();
-        let cfg = load_strategy_toml(&dir, "demo").expect("should load");
-        assert_eq!(cfg.strategy_type, "lua");
-        assert_eq!(cfg.get_str("script"), Some("function on_tick(ctx) return {} end"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
 
-    #[test]
-    fn test_load_toml_lua_missing_script_errors() {
-        let dir =
-            std::env::temp_dir().join(format!("ricow-mod-test-missing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("bad.toml"),
-            r#"
-[strategy]
-name = "bad"
-type = "lua"
-enabled = true
-exchange = "binance"
-
-[strategy.params]
-pair = "ETH"
-"#,
-        )
-        .unwrap();
-        let err = load_strategy_toml(&dir, "bad").expect_err("lua 无 script/script_path 应报错");
-        assert!(err.to_string().contains("script"), "err = {err}");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn test_load_toml_inline_script_compat() {
-        // 旧 create_strategy 部署: TOML 内嵌 script 字符串, 无需 script_path。
-        let dir =
-            std::env::temp_dir().join(format!("ricow-mod-test-inline-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("old.toml"),
-            r#"
-[strategy]
-name = "old"
-type = "lua"
-enabled = true
-exchange = "binance"
-
-[strategy.params]
-pair = "ETH"
-script = "function on_tick(ctx) return {} end"
-"#,
-        )
-        .unwrap();
-        let cfg = load_strategy_toml(&dir, "old").expect("should load");
-        assert!(cfg.get_str("script").unwrap().contains("on_tick"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // ---- 023: 改参数 / 删策略 宿主内核(写文件路径) ----
-
-    /// 临时数据目录(带 strategies/), 返回 (root, strategies_dir)。
-    fn temp_root(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("ricow-mod-023-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("strategies");
-        std::fs::create_dir_all(&dir).unwrap();
-        (root, dir)
-    }
-
-    fn write_strategy(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
-        let p = dir.join(format!("{name}.toml"));
-        std::fs::write(&p, body).unwrap();
-        p
-    }
-
-    const SAMPLE: &str = r#"
-[strategy]
-name = "g1"
-type = "lua"
-enabled = true
-exchange = "binance"
-market = "futures"
-position_mode = "hedge"
-live_enabled = true
-
-[strategy.params]
-pair = "ETH"
-upper_price = 100.0
-script_path = "g1.lua"
-"#;
-
-    #[test]
-    fn test_update_strategy_params_keeps_other_fields_and_backs_up() {
-        let (root, dir) = temp_root("update");
-        write_strategy(&dir, "g1", SAMPLE);
-
-        let diffs = update_strategy_params_in(
-            &root,
-            "g1",
-            &[("upper_price".to_string(), ConfigValue::Float(120.0))],
-        )
-        .expect("应改成功");
-        assert_eq!(diffs.len(), 1);
-        assert_eq!(diffs[0].0, "upper_price");
-        assert!(diffs[0].1.contains("100"), "改前值应回显: {:?}", diffs[0].1);
-        assert!(diffs[0].1.contains("120"), "改后值应回显: {:?}", diffs[0].1);
-
-        // 顶层字段一个不动(尤其 live_enabled: 实盘开关不归"改参数"管)
-        let after = std::fs::read_to_string(dir.join("g1.toml")).unwrap();
-        let cfg = StrategyConfig::from_toml(&after).unwrap();
-        assert!(cfg.live_enabled, "live_enabled 不得被改参数顺手打开/关掉");
-        assert!(cfg.enabled);
-        assert_eq!(cfg.market, "futures");
-        assert_eq!(cfg.position_mode, "hedge");
-        assert_eq!(cfg.get_str("pair"), Some("ETH"), "未提到的参数保持原值");
-        assert_eq!(cfg.get_str("script_path"), Some("g1.lua"), "script_path 不得丢");
-        assert_eq!(cfg.params.get("upper_price").and_then(|v| v.as_f64()), Some(120.0));
-
-        // 时间戳备份留在同目录
-        let baks: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().map(str::to_string))
-            .filter(|n| n.starts_with("g1.toml.") && n.ends_with(".bak"))
-            .collect();
-        assert_eq!(baks.len(), 1, "应留一份 .bak: {baks:?}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn test_update_strategy_params_rejects_bad_input_without_writing() {
-        let (root, dir) = temp_root("update-reject");
-        let path = write_strategy(&dir, "g1", SAMPLE);
-        let before = std::fs::read_to_string(&path).unwrap();
-
-        // 空更新
-        assert!(update_strategy_params_in(&root, "g1", &[]).is_err());
-        // 路径穿越名
-        assert!(update_strategy_params_in(
-            &root,
-            "../evil",
-            &[("a".to_string(), ConfigValue::Float(1.0))]
-        )
-        .is_err());
-        // 不存在的策略
-        assert!(update_strategy_params_in(
-            &root,
-            "nope",
-            &[("a".to_string(), ConfigValue::Float(1.0))]
-        )
-        .is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "拒绝路径不得落盘");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn test_delete_strategy_files_removes_toml_and_lua_only() {
-        let (root, dir) = temp_root("delete");
-        write_strategy(&dir, "g1", SAMPLE);
-        std::fs::write(dir.join("g1.lua"), "function on_tick(ctx) return {} end").unwrap();
-        // logs/ 不得被碰
-        let logs = root.join("logs");
-        std::fs::create_dir_all(&logs).unwrap();
-        let log = logs.join("g1.log");
-        std::fs::write(&log, "trace").unwrap();
-
-        let removed = delete_strategy_files_in(&root, "g1").expect("应删成功");
-        assert_eq!(removed, vec!["g1.lua".to_string(), "g1.toml".to_string()]);
-        assert!(!dir.join("g1.toml").exists());
-        assert!(!dir.join("g1.lua").exists());
-        assert!(log.exists(), "logs/ 必须保留(追溯用)");
-
-        // 已删光后再删 → 明确报错, 不静默成功
-        assert!(delete_strategy_files_in(&root, "g1").is_err());
-        // 非法名 → 拒绝
-        assert!(delete_strategy_files_in(&root, "../x").is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }
 
-// ---- 回测报告打印 (002: backtest 与 create 共用同一口径, 避免两处格式漂移) ----
+// ---- 回测报告打印 (002: backtest 与 run 共用同一口径, 避免两处格式漂移) ----
 
 /// `Option<f64>` 展示: 无值打 `n/a`。
 pub(crate) fn fmt_opt(v: Option<f64>, digits: usize) -> String {
@@ -1179,11 +730,10 @@ pub(crate) fn fmt_opt(v: Option<f64>, digits: usize) -> String {
     }
 }
 
-/// 回测报告正文 (表头由调用方给出, 便于区分 `backtest` 与 `create` 两条入口)。
+/// 回测报告正文 (表头由调用方给出, 便于区分不同入口)。
 ///
-/// **单一口径**(019 FR-014): CLI `ricow backtest`/`create` 的打印与 AI 工具 `run_backtest`
-/// 都走本函数, 不各写一份格式化逻辑(避免数字与定义漂移)。返回 String 而非直接打印 ——
-/// 由调用方决定是打印还是喂给模型。
+/// **单一口径**(019 FR-014): 所有打印回测报告的入口都走本函数, 不各写一份格式化逻辑
+/// (避免数字与定义漂移)。返回 String 而非直接打印 —— 由调用方决定去向。
 pub(crate) fn format_backtest_report(
     report: &ricow_strategy::BacktestReport,
     header: &str,
@@ -1355,7 +905,7 @@ pub(crate) fn format_backtest_report(
             None => line!(out, "  基准对照: 满仓持有 {ret:+.2}% (最大回撤 {dd})"),
         }
     }
-    // 测试参数区块 (032+ 可观测性): 生效配置全量通用 dump (调用方已剔除 script 源码)。
+    // 测试参数区块 (032+ 可观测性): 生效配置全量通用 dump。
     // 架构铁律: 只搬运 key-value, 不点名任何策略参数。
     if !test_params.is_empty() {
         line!(out, "  --- 测试参数 (生效配置全量) ---");
@@ -1546,7 +1096,6 @@ pub(crate) fn format_backtest_report(
 /// Dry Run 起点留痕 (002 FR-006): 首次以 Dry Run 运行时, 把起点写进策略 TOML 的 `dry_run_started_at`。
 ///
 /// - 只在 `strategies/<name>.toml` **已存在**时写回 (直跑/内置策略无文件 → 返回 None, 不凭空建文件);
-/// - 写盘用副本, 并摘掉内存中由 loader/门禁注入的 `script` 内容 —— 否则整段 Lua 会被固化进 TOML;
 /// - 已记录过(`dry_run_started_at` 非空)由调用方判断, 本函数不做覆盖。
 pub(crate) fn record_dry_run_start(
     config: &StrategyConfig,
@@ -1556,9 +1105,6 @@ pub(crate) fn record_dry_run_start(
         return Ok(None);
     }
     let mut out = config.clone();
-    if out.get_str("script_path").is_some() {
-        out.params.remove("script");
-    }
     // 字段类型是 ISO8601 字符串 (见 StrategyConfig), 与既有 TOML 写法 `2026-07-18T00:00:00Z` 一致
     out.dry_run_started_at = Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
     let toml_str =

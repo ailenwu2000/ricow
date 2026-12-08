@@ -7,7 +7,6 @@
 //! 注: ta 0.5 无 WMA/ADX/MOM, 此三项在模块内自实现 (简单/标准定义, 附公式);
 //! stoch 用 FastStochastic (ta 0.5 仅单值输出, 无 k/d 双线结构)。
 
-use mlua::Lua;
 use ricow_core::Kline;
 use rust_decimal::prelude::ToPrimitive;
 use ta::indicators::{
@@ -25,32 +24,12 @@ pub struct MacdOutput {
     pub hist: f64,
 }
 
-impl mlua::IntoLua for MacdOutput {
-    fn into_lua(self, lua: &Lua) -> mlua::Result<mlua::Value> {
-        let t = lua.create_table()?;
-        t.set("main", self.main)?;
-        t.set("signal", self.signal)?;
-        t.set("hist", self.hist)?;
-        Ok(mlua::Value::Table(t))
-    }
-}
-
 /// 布林带输出: 上轨 / 中轨 / 下轨。
 #[derive(Debug, Clone, Copy)]
 pub struct BollOutput {
     pub upper: f64,
     pub mid: f64,
     pub lower: f64,
-}
-
-impl mlua::IntoLua for BollOutput {
-    fn into_lua(self, lua: &Lua) -> mlua::Result<mlua::Value> {
-        let t = lua.create_table()?;
-        t.set("upper", self.upper)?;
-        t.set("mid", self.mid)?;
-        t.set("lower", self.lower)?;
-        Ok(mlua::Value::Table(t))
-    }
 }
 
 /// OHLC 适配视图 (Kline 是外部类型, 用本地类型实现 ta 的 Open/High/Low/Close/Volume)。

@@ -45,7 +45,7 @@ cargo test -p ricow_binance -- --ignored --test-threads=1
 
 - 产物落 `specs/changes/<feature>/`(spec.md / plan.md / tasks.md,收敛后加 converge.md),**不要**把计划留在临时目录。
 - 小改动(typo / 文档同步)可直接提 PR,不必走全流程。
-- 影响系统级行为的变更,收尾时必须同步复核 `specs/architecture.md` / `lua-api.md` / `backtest.md` 里受影响章节与测试基线数字。
+- 影响系统级行为的变更,收尾时必须同步复核 `specs/architecture.md` / `strategy-api.md` / `backtest.md` 里受影响章节与测试基线数字。
 
 ## 四、分支、提交与 PR
 

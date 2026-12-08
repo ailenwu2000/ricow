@@ -9,14 +9,9 @@
 # 用法:
 #   bash scripts/ci_grep_gates.sh          # 退出码 0 = 全绿
 #
-# 姊妹脚本(**不进本脚本**, 各有各的触发方式):
-#   node scripts/web_frontend_check.mjs    # 前端静态检查: 语法 / 双语键一一对应 / 文案引用完整性 /
-#                                          # 首页 data-zh↔data-en 配对 / router.parseHash 边界 / 同名碰撞
-#     → **057-G6 起进 ci.yml 的 frontend job**(此前"故意不进": 顾虑是多绑一个 node 运行时。
-#       但 test job 的 matrix 本就三平台且 node 预装, 额外成本很小; 更硬的理由是 054 抓到过
-#       `skipBox` TDZ 真实缺陷而当时**四道静态门全绿**)。本脚本仍是**零依赖**, 所以不调它。
-#   node scripts/probe_web_ui.mjs          # CDP 真机走查: 需真浏览器 + headless, 进 nightly.yml。
-#                                          # 保留这一层的理由同上 —— 静态门结构上抓不到运行期缺陷。
+# 070 注: 原红线「AI 工具层零落盘」与「execute_strategy 落盘入口唯一」已随 AI/Web
+# 体系整体下线而移除; 策略守卫(参数名不撞引擎保留键)迁移到
+# `cargo test -p ricow_strategies --test manifest_guard`。
 #
 # 新增红线时: 先想清楚"违反它的代价"与"误报概率"。宁可少一条, 不要留一条天天误报的。
 set -uo pipefail
@@ -93,7 +88,6 @@ fail() {
 pass() { printf '%s[ok]%s %s%s\n' "$GREEN" "$RESET" "$1" "$DIM$2$RESET"; }
 
 ALL_SRC=$(find crates -type f -name '*.rs' -path '*/src/*' | sort)
-AI_SRC=$(find crates/ricow/src/ai -type f -name '*.rs' 2>/dev/null | sort)
 
 if [ -z "$ALL_SRC" ]; then
     printf '找不到任何源码 (crates/**/src/**/*.rs) —— 是否在仓库根运行?\n' >&2
@@ -101,25 +95,7 @@ if [ -z "$ALL_SRC" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 红线 1: AI 工具层零落盘。
-#
-# `crates/ricow/src/ai/` 是"模型能直接驱动的"那一层, 它只允许**提议**动作;
-# 真正的落盘必须由宿主在用户确认后执行 (`ai/session.rs::execute_confirmed` → 引擎)。
-# 一旦这层出现 fs::write / create_dir_all, 就等于给模型开了一条绕过确认门的写通道。
-# ---------------------------------------------------------------------------
-hits=$(non_test_lines $AI_SRC \
-    | grep -E '(std::)?fs::(write|remove_file|remove_dir_all|rename|copy|create_dir|create_dir_all)[[:space:]]*\(|File::create[[:space:]]*\(|OpenOptions::new[[:space:]]*\(' \
-    || true)
-if [ -n "$hits" ]; then
-    fail "AI 工具层不得直接落盘 (写操作必须经确认门)" \
-        "crates/ricow/src/ai/ 的生产代码只允许提议动作; 落盘走 ai/session.rs::execute_confirmed。" \
-        "$hits"
-else
-    pass "AI 工具层零落盘" "(crates/ricow/src/ai/, 排除 #[cfg(test)])"
-fi
-
-# ---------------------------------------------------------------------------
-# 红线 2: 明文密钥不进日志 / 对话 sink。
+# 红线 1: 明文密钥不进日志 / 对话 sink。
 #
 # 密钥一旦进了 stdout / stderr / tracing, 就会落进日志文件、终端回滚缓冲、Web SSE 流。
 # 打印"是否已配置"要用布尔量, 不要打印值本身 (哪怕只打印前几位)。
@@ -137,7 +113,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 红线 3: 主干不留调试残留。
+# 红线 2: 主干不留调试残留。
 # ---------------------------------------------------------------------------
 hits=$(non_test_lines $ALL_SRC | grep -E '\bdbg!\(|\btodo!\(|\bunimplemented!\(' || true)
 if [ -n "$hits" ]; then
@@ -149,29 +125,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 红线 4: 策略落盘只有一个入口。
-#
-# `execute_strategy` 会消费一次性 token 并写 strategies/*.toml|*.lua。
-# 它只允许出现在两处调用点 (CLI `deploy` 与对话确认后的宿主执行) + 引擎内的定义处;
-# 任何新调用点都意味着多了一条不受确认门约束的落盘路径。
-# ---------------------------------------------------------------------------
-# 用 awk 按第 1 列 (文件路径) 过滤而非 grep: `non_test_lines` 的分隔符是真正的 TAB,
-# 而 ERE 里的 `\t` 不是转义 —— 用 grep 写这个白名单会静默失效 (只剩"看起来对")。
-hits=$(non_test_lines $ALL_SRC | awk -F'\t' '
-    $3 ~ /(^|[^a-zA-Z_])execute_strategy[[:space:]]*\(/ &&
-    $1 != "crates/ricow/src/commands/deploy.rs" &&
-    $1 != "crates/ricow/src/ai/session.rs" &&
-    $1 != "crates/ricow_engine/src/strategy.rs" { print }')
-if [ -n "$hits" ]; then
-    fail "execute_strategy 只允许既有两处调用点 (+ 引擎定义处)" \
-        "新调用点等于多一条绕过取消/确认门的落盘路径; 确有必要请同步更新本脚本的注释与白名单。" \
-        "$hits"
-else
-    pass "落盘入口唯一" "(execute_strategy: deploy.rs / ai/session.rs / 定义处)"
-fi
-
-# ---------------------------------------------------------------------------
-# 红线 5: 生产代码不得对 `Instant` 做裸减法 (`instant - duration`)。
+# 红线 3: 生产代码不得对 `Instant` 做裸减法 (`instant - duration`)。
 #
 # `Instant` 的零点 = 平台单调时钟起点 (Windows 锚在系统启动时刻)。任何 `instant - d`
 # 在"当前时刻距零点不足 d"时都会 **panic**: `overflow when subtracting duration from

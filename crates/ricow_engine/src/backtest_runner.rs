@@ -257,8 +257,8 @@ pub fn build_interval_ticks(
 /// (市价即时按本 tick 各 pair bar open 成交; 资金不足拒单计数) → drain_fills/on_fill]
 /// → on_stop → report_portfolio (策略统计 state_snapshot 透传进报告)。
 ///
-/// `signal_klines` (bs_momentum Lua 化, 2026-09-09): 美股信号日线 (键 = 原始 pair 名,
-/// 装配层按窗口截取), 构造 ctx 后装载 — 组合信号模式下 ctx:klines(pair) 返回按全局
+/// `signal_klines` (组合信号模式, 2026-09-09 引入): 美股信号日线 (键 = 原始 pair 名,
+/// 装配层按窗口截取), 构造 ctx 后装载 — 组合信号模式下 ctx.klines(pair) 返回按全局
 /// tick 时间截断的信号段 (无前视); 空 map = 信号通道关闭 (纯成交轨, 现行为)。
 pub fn run_portfolio_backtest(
     config: StrategyConfig,
@@ -291,8 +291,7 @@ pub fn run_portfolio_backtest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ricow_core::OrderSide;
-    use ricow_strategy::{ConfigValue, LuaStrategy};
+    use ricow_core::{OrderAction, OrderRequest, OrderSide, OrderType};
     use rust_decimal::prelude::ToPrimitive;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
@@ -312,7 +311,7 @@ mod tests {
     fn strategy_config() -> StrategyConfig {
         StrategyConfig {
             name: "bsm-runner".into(),
-            strategy_type: "lua".into(),
+            strategy_type: "test".into(),
             enabled: true,
             exchange: "binance".into(),
             params: Default::default(),
@@ -357,56 +356,62 @@ mod tests {
         Balance { asset: "USDT".into(), free: Decimal::from(initial), locked: Decimal::ZERO }
     }
 
-    /// Lua 名单型轮动脚本 (T5.3: 组合冒烟改 LuaStrategy 驱动 — 替代将删的 BsMomentum):
-    /// plan[tick] = 目标名单, truth-based diff (现查持仓) 先卖后买, 预算 = min(E'/5, cash/m)
-    /// 净回笼口径 (fee=10bps 默认, 与撮合同源经 ctx:config_f64), 语义对齐 bs_momentum.lua。
-    const ROTATION_SCRIPT: &str = r#"
-        plan = { {}, { "TSLABUSDT" }, { "TSLABUSDT", "NVDABUSDT" } }
-        tick = 0
-        pool = { "TSLABUSDT", "NVDABUSDT" }
-        function on_tick(ctx)
-            tick = tick + 1
-            local targets = {}
-            for _, p in ipairs(plan[tick] or {}) do targets[p] = true end
-            local orders = {}
-            for _, p in ipairs(pool) do
-                local sz = ctx:pos_size(p, "long")
-                if sz > 0 and not targets[p] then
-                    orders[#orders + 1] = { pair = p, side = "sell", size = sz,
-                                            order_type = "market", reduce_only = true }
-                end
-            end
-            local newcomers = {}
-            for _, p in ipairs(pool) do
-                if targets[p] and ctx:pos_size(p, "long") <= 0 then
-                    newcomers[#newcomers + 1] = p
-                end
-            end
-            local fee = ctx:config_f64("fee_taker_bps") / 10000
-            local cash = ctx:balance("USDT") or 0
-            local m = #newcomers
-            if m > 0 then
-                local per = math.min(cash / 5, cash / m) * 0.9999
-                for _, p in ipairs(newcomers) do
-                    local px = ctx:price(p) or 0
-                    if px > 0 then
-                        orders[#orders + 1] = { pair = p, side = "buy",
-                                                size = per / px / (1 + fee),
-                                                order_type = "market" }
-                    end
-                end
-            end
-            return orders
-        end
-    "#;
+    // ---- 测试用 Rust 策略 (070: 引擎测试不依赖任何脚本运行时) ----
 
-    fn lua_strategy() -> (LuaStrategy, StrategyConfig) {
-        let mut cfg = strategy_config();
-        cfg.params.insert("script".into(), ConfigValue::String(ROTATION_SCRIPT.into()));
-        // universe 键 → Lua 快照组合模式: 逐只填池内 price/position (T3.2 判据)。
-        cfg.params.insert("universe".into(), ConfigValue::String("TSLABUSDT,NVDABUSDT".into()));
-        let s = LuaStrategy::from_source(ROTATION_SCRIPT, cfg.clone()).expect("脚本应编译通过");
-        (s, cfg)
+    /// 名单型轮动 (组合冒烟): plan[tick] = 目标名单, truth-based diff 先卖后买,
+    /// 预算 = min(E'/5, cash/m) 净回笼口径 —— 与旧脚本冒烟语义一致。
+    struct RotationStrategy {
+        plan: Vec<Vec<String>>,
+        pool: Vec<String>,
+        tick: usize,
+    }
+    impl Strategy for RotationStrategy {
+        fn on_init(&mut self, _ctx: &mut dyn Context) {}
+        fn on_tick(&mut self, ctx: &mut dyn Context) -> Vec<OrderRequest> {
+            self.tick += 1;
+            let targets: Vec<String> = self.plan.get(self.tick - 1).cloned().unwrap_or_default();
+            let mut orders = Vec::new();
+            // 先卖: 池内持有但不在目标名单 → 全平 (reduce_only)。
+            for p in &self.pool {
+                let sz = ctx
+                    .position_directional(p, OrderSide::Buy)
+                    .map(|x| x.size)
+                    .unwrap_or(Decimal::ZERO);
+                if sz > Decimal::ZERO && !targets.contains(p) {
+                    let mut o = OrderRequest::new_market(p.clone(), OrderSide::Sell, sz);
+                    o.reduce_only = true;
+                    orders.push(o);
+                }
+            }
+            // 后买: 目标名单内未持有 → 按预算市价建仓。
+            let newcomers: Vec<String> = self
+                .pool
+                .iter()
+                .filter(|p| {
+                    targets.contains(p)
+                        && ctx
+                            .position_directional(p, OrderSide::Buy)
+                            .map(|x| x.size)
+                            .unwrap_or(Decimal::ZERO)
+                            <= Decimal::ZERO
+                })
+                .cloned()
+                .collect();
+            let m = newcomers.len();
+            if m > 0 {
+                let cash = ctx.balance("USDT").and_then(|d| d.to_f64()).unwrap_or(0.0);
+                let per = (cash / 5.0).min(cash / m as f64) * 0.9999;
+                for p in &newcomers {
+                    if let Some(px) = ctx.price(p).and_then(|d| d.to_f64()) {
+                        if px > 0.0 {
+                            let size = Decimal::from_f64_retain(per / px).unwrap();
+                            orders.push(OrderRequest::new_market(p.clone(), OrderSide::Buy, size));
+                        }
+                    }
+                }
+            }
+            orders
+        }
     }
 
     #[test]
@@ -444,11 +449,19 @@ mod tests {
 
     #[test]
     fn test_run_portfolio_two_pairs_match_and_route() {
-        // 端到端 (LuaStrategy 驱动, T5.3): 名单 [TSLA] tick2 → 建 TSLA; [TSLA, NVDA]
+        // 端到端 (Rust 策略驱动): 名单 [TSLA] tick2 → 建 TSLA; [TSLA, NVDA]
         // tick3 → 留存 TSLA + 买入 NVDA。断言撮合按 pair 路由、成交价 = 本 tick open
         // (非前视)、预算净回笼口径零拒单。
         let initial = balance(100_000);
-        let (mut s, cfg) = lua_strategy();
+        let mut s = RotationStrategy {
+            plan: vec![
+                vec![],
+                vec!["TSLABUSDT".into()],
+                vec!["TSLABUSDT".into(), "NVDABUSDT".into()],
+            ],
+            pool: vec!["TSLABUSDT".into(), "NVDABUSDT".into()],
+            tick: 0,
+        };
 
         // 3 tick 日历; TSLA tick2 open=100 close=200 (大幅拉升, 防"按 close 成交"静默前视)。
         let ticks = vec![
@@ -467,7 +480,7 @@ mod tests {
         ];
 
         let report = run_portfolio_backtest(
-            cfg, // 与策略同一 config (含 universe) — ctx 装载后快照按池遍历
+            strategy_config(),
             initial,
             &ticks,
             &mut s,
@@ -493,92 +506,132 @@ mod tests {
             "NVDA 成交价应≈tick3 open 205, 实得 {nvda_price}"
         );
         // 组合估值: 预算 = min(E/5, cash/m) ≈ 每新进 20k (E/5 主导)。
-        // TSLA 建仓 ~20k @100 → 期末 @205 ≈ 41k; NVDA 建仓 ~24k?→ 实际 20k @205 → 期末
-        // @210 ≈ 20.5k; 现金 ≈ 60k ⇒ 权益 ≈ 121k (价格故意大涨以验前视, 非泡沫)。
+        // TSLA 建仓 ~20k @100 → 期末 @205 ≈ 41k; NVDA 建仓 ~16k @205 → 期末
+        // @210 ≈ 16.4k; 现金 ≈ 64k ⇒ 权益 ≈ 121k (价格故意大涨以验前视, 非泡沫)。
         let fe = report.final_equity.to_f64().unwrap();
         assert!(fe > 110_000.0 && fe < 130_000.0, "期末权益异常 (期望≈121k): {fe}");
         assert_eq!(report.fills[0].pair, "TSLABUSDT", "先建 TSLA 后建 NVDA (名单序)");
     }
 
-    #[test]
-    fn test_rejected_order_visible_to_lua() {
-        // 审计 #3: 拒单/撤单必须对 Lua 可见。脚本下一笔巨额买单 → 资金不足拒单 →
-        // 引擎经 on_order_update 回传 Rejected, Lua 侧 seen_status 记为 "rejected"。
-        let script = r#"
-            function on_tick(ctx)
-                return { { pair = "TSLABUSDT", side = "buy", order_type = "market", size = 999999 } }
-            end
-            function on_order_update(ctx, upd)
-                ctx:state_set("seen_status", upd.status)
-            end
-        "#;
-        let mut cfg = strategy_config();
-        cfg.params.insert("script".into(), ConfigValue::String(script.into()));
-        let mut s = LuaStrategy::from_source(script, cfg.clone()).expect("脚本应编译通过");
+    /// 拒单/撤单回传观测: 记录最近一次 on_order_update 状态。
+    type RecorderFn = Box<dyn FnMut(&mut dyn Context, usize) -> Vec<OrderRequest> + Send + Sync>;
+    struct UpdateRecorder {
+        script: RecorderFn,
+        tick: usize,
+        seen: Option<String>,
+        stats: Vec<(String, String)>,
+    }
+    impl Strategy for UpdateRecorder {
+        fn on_init(&mut self, _ctx: &mut dyn Context) {}
+        fn on_tick(&mut self, ctx: &mut dyn Context) -> Vec<OrderRequest> {
+            self.tick += 1;
+            (self.script)(ctx, self.tick)
+        }
+        fn on_order_update(&mut self, _ctx: &mut dyn Context, upd: ricow_core::OrderUpdate) {
+            self.seen = Some(upd.status.to_string());
+        }
+        fn state_snapshot(&self) -> Vec<(String, String)> {
+            let mut v = self.stats.clone();
+            if let Some(s) = &self.seen {
+                v.push(("seen_status".into(), s.clone()));
+            }
+            v
+        }
+    }
 
+    #[test]
+    fn test_rejected_order_visible_to_strategy() {
+        // 审计 #3: 拒单必须回传策略。一笔巨额买单 → 资金不足拒单 →
+        // 引擎经 on_order_update 回传 Rejected。
+        let mut s = UpdateRecorder {
+            script: Box::new(|_ctx, _tick| {
+                vec![OrderRequest::new_market("TSLABUSDT", OrderSide::Buy, Decimal::from(999_999))]
+            }),
+            tick: 0,
+            seen: None,
+            stats: Vec::new(),
+        };
+        let cfg = strategy_config();
         let initial = balance(1_000);
         let ticks = vec![vec![("TSLABUSDT".to_string(), kline(1, 100, 101))]];
 
         let report = run_portfolio_backtest(cfg, initial, &ticks, &mut s, HashMap::new());
 
         assert_eq!(report.rejected_count, 1, "巨额买单必被资金不足拒单");
-        let snap = s.state_snapshot();
-        let seen = snap.iter().find(|(k, _)| k == "seen_status").map(|(_, v)| v.clone()).unwrap();
-        assert_eq!(seen, "rejected", "拒单必须经 on_order_update 回传给 Lua");
+        assert_eq!(s.seen.as_deref(), Some("rejected"), "拒单必须经 on_order_update 回传");
+    }
+
+    /// 期末强平 + state_snapshot 透传观测策略。
+    struct OpenAndHold {
+        bought: bool,
+        stats: Vec<(String, String)>,
+    }
+    impl Strategy for OpenAndHold {
+        fn on_init(&mut self, ctx: &mut dyn Context) {
+            ctx.need_klines("primary", "1d", 1);
+        }
+        fn on_tick(&mut self, _ctx: &mut dyn Context) -> Vec<OrderRequest> {
+            if !self.bought {
+                self.bought = true;
+                return vec![OrderRequest::new_market("TSLABUSDT", OrderSide::Buy, dec!(1))];
+            }
+            Vec::new()
+        }
+        fn on_stop(&mut self, _ctx: &mut dyn Context) {
+            self.stats.push(("stat_hello".into(), "world".into()));
+        }
+        fn state_snapshot(&self) -> Vec<(String, String)> {
+            self.stats.clone()
+        }
+    }
+    impl OpenAndHold {
+        fn new() -> Self {
+            Self { bought: false, stats: Vec::new() }
+        }
     }
 
     #[test]
     fn test_run_backtest_close_at_end_and_strategy_stats_passthrough() {
-        // 032+ 可观测性: run_backtest(close_at_end=true) 收尾强平 + on_stop 的 state_set
+        // 032+ 可观测性: run_backtest(close_at_end=true) 收尾强平 + on_stop 的统计
         // 经 report.strategy_stats 透传 (引擎只搬运 key-value, 不解释键名)。
-        let script = r#"
-            function on_init(ctx) ctx:need_klines("primary", "1d", 1) end
-            function on_tick(ctx)
-                -- 首 tick 市价开多 1 手, 之后不再下单 (留持仓给期末强平)。
-                if ctx:pos_size("TSLABUSDT", "long") <= 0 then
-                    return { { pair = "TSLABUSDT", side = "buy", order_type = "market", size = 1 } }
-                end
-                return {}
-            end
-            function on_stop(ctx) ctx:state_set("stat_hello", "world") end
-        "#;
+        let mut s = OpenAndHold::new();
         let mut cfg = strategy_config();
-        cfg.params.insert("script".into(), ConfigValue::String(script.into()));
-        cfg.params.insert("pair".into(), ConfigValue::String("TSLABUSDT".into()));
-        let mut s = LuaStrategy::from_source(script, cfg.clone()).expect("脚本应编译通过");
+        cfg.params.insert("pair".into(), ricow_strategy::ConfigValue::String("TSLABUSDT".into()));
         let klines = vec![kline(1, 100, 101), kline(2, 101, 102)];
         let report = run_backtest(cfg, balance(100_000), &klines, &mut s, true);
         // 期末强平: 开多 1 手后收尾平掉 → 报告标注 applied, 且末尾多一笔平仓 fill。
         assert!(report.close_at_end_applied, "close_at_end=true 应触发期末强平标注");
-        // 策略统计透传: on_stop 的 state_set 应出现在 strategy_stats。
+        // 策略统计透传: on_stop 写入的键应出现在 strategy_stats。
         let hello =
             report.strategy_stats.iter().find(|(k, _)| k == "stat_hello").map(|(_, v)| v.clone());
         assert_eq!(hello.as_deref(), Some("world"), "strategy_stats 应透传 on_stop 写入的键");
     }
 
     #[test]
-    fn test_cancelled_order_visible_to_lua() {
+    fn test_cancelled_order_visible_to_strategy() {
         // 审计 #3 (撤单路径): 策略先挂限价买单(不成交), 下一 tick 撤单 → 引擎经
-        // on_order_update 回传 Cancelled, Lua 侧 seen_status 记为 "cancelled"。
-        let script = r#"
-            tickn = 0
-            function on_tick(ctx)
-                tickn = tickn + 1
-                if tickn == 1 then
-                    return { { pair = "TSLABUSDT", side = "buy", order_type = "limit", price = 50, size = 1 } }
-                elseif tickn == 2 then
-                    return { { pair = "TSLABUSDT", action = "cancel_pending" } }
-                end
-                return {}
-            end
-            function on_order_update(ctx, upd)
-                ctx:state_set("seen_status", upd.status)
-            end
-        "#;
-        let mut cfg = strategy_config();
-        cfg.params.insert("script".into(), ConfigValue::String(script.into()));
-        let mut s = LuaStrategy::from_source(script, cfg.clone()).expect("脚本应编译通过");
-
+        // on_order_update 回传 Cancelled。
+        let mut s = UpdateRecorder {
+            script: Box::new(|_ctx, tick| match tick {
+                1 => vec![OrderRequest::new_limit("TSLABUSDT", OrderSide::Buy, dec!(50), dec!(1))],
+                2 => vec![OrderRequest {
+                    pair: "TSLABUSDT".into(),
+                    side: OrderSide::Buy,
+                    order_type: OrderType::Limit,
+                    price: None,
+                    size: Decimal::ZERO,
+                    reduce_only: false,
+                    position_side: None,
+                    action: OrderAction::CancelPending,
+                    client_order_id: String::new(),
+                }],
+                _ => Vec::new(),
+            }),
+            tick: 0,
+            seen: None,
+            stats: Vec::new(),
+        };
+        let cfg = strategy_config();
         let initial = balance(1_000);
         // 两个 tick: 第一个挂限价买单(价 50 < 现价 100, 挂单不成交), 第二个撤单。
         let ticks = vec![
@@ -589,106 +642,49 @@ mod tests {
         let report = run_portfolio_backtest(cfg, initial, &ticks, &mut s, HashMap::new());
 
         assert_eq!(report.fills.len(), 0, "限价买单价 50 低于现价 100, 不应成交");
-        let snap = s.state_snapshot();
-        let seen = snap.iter().find(|(k, _)| k == "seen_status").map(|(_, v)| v.clone()).unwrap();
-        assert_eq!(seen, "cancelled", "撤单必须经 on_order_update 回传给 Lua");
-    }
-
-    #[test]
-    fn test_run_portfolio_smart_position_e2e() {
-        // 061 e2e: 真实 smart_position.lua 经 run_portfolio_backtest 全链路 —
-        // tick0 双币各建 target_pct×w_i=25% 腿, tick24 闲置现金入理财,
-        // on_stop 统计透传进报告, 期末权益含理财腿面值。
-        const SP_LUA: &str = include_str!("../../../strategies/spot/smart_position.lua");
-        let mut cfg = strategy_config();
-        cfg.params.insert("script".into(), ConfigValue::String(SP_LUA.into()));
-        cfg.params.insert("pair".into(), ConfigValue::String("ETHUSDT".into()));
-        cfg.params.insert("universe".into(), ConfigValue::String("ETHUSDT,SOLUSDT".into()));
-        cfg.params.insert("interval".into(), ConfigValue::String("1h".into()));
-        // TOML 默认值注入 (对齐 CLI 生效配置口径: config_f64 缺失键返回 0 而非 nil)。
-        for (k, v) in [
-            ("target_pct", 0.5),
-            ("cycle_days", 1.0),
-            ("rebalance_threshold_pct", 2.0),
-            ("earn_enabled", 1.0),
-            ("earn_buffer_pct", 0.5),
-            ("earn_apr", 0.02),
-            ("min_notional", 5.0),
-            ("fee_side", 0.001),
-        ] {
-            cfg.params.insert(k.into(), ConfigValue::Float(v));
-        }
-        let mut s = LuaStrategy::from_source(SP_LUA, cfg.clone()).expect("脚本应编译通过");
-
-        let ticks: Vec<Vec<(String, Kline)>> = (0..48)
-            .map(|h| {
-                let ms = h * 3_600_000;
-                vec![
-                    ("ETHUSDT".to_string(), kline_at(ms, 100)),
-                    ("SOLUSDT".to_string(), kline_at(ms, 100)),
-                ]
-            })
-            .collect();
-
-        let report = run_portfolio_backtest(cfg, balance(10_000), &ticks, &mut s, HashMap::new());
-
-        assert_eq!(report.rejected_count, 0, "资金充足不应拒单");
-        assert_eq!(report.fills.len(), 2, "平 bar 全程仅两笔建仓成交");
-        assert!(report.fills.iter().any(|f| f.pair == "ETHUSDT"), "ETH 建仓成交");
-        assert!(report.fills.iter().any(|f| f.pair == "SOLUSDT"), "SOL 建仓成交");
-
-        let stat = |k: &str| -> String {
-            report
-                .strategy_stats
-                .iter()
-                .find(|(key, _)| key == k)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default()
-        };
-        assert_eq!(stat("stat_universe"), "ETHUSDT,SOLUSDT", "on_stop 统计应透传进报告");
-        let earn_final: f64 = stat("stat_earn_final").parse().unwrap();
-        assert!(earn_final > 4900.0 && earn_final < 5000.0, "tick24 闲置现金入理财: {earn_final}");
-
-        // 期末权益含理财腿 (mark_to_market_portfolio 计入面值): 平 bar 仅建仓费磨损 ≈5。
-        let fe = report.final_equity.to_f64().unwrap();
-        assert!((fe - 9995.0).abs() < 5.0, "final_equity 应含理财腿且≈初始−费: {fe}");
+        assert_eq!(s.seen.as_deref(), Some("cancelled"), "撤单必须经 on_order_update 回传");
     }
 
     // ------------------------------------------------------------------
     // 034 事件驱动决策: on_fill 可返回订单, 引擎"成交→决策→挂单"零节流闭环
     // ------------------------------------------------------------------
 
-    /// 工具: 单标的 Lua 回测 (3 根等价 bar, 现价恒 100)。
-    fn run_lua(script: &str) -> ricow_strategy::BacktestReport {
-        let mut cfg = strategy_config();
-        cfg.params.insert("script".into(), ConfigValue::String(script.into()));
-        let mut s = LuaStrategy::from_source(script, cfg.clone()).expect("脚本应编译通过");
+    /// 工具: 单标的 Rust 回测 (3 根等价 bar, 现价恒 100)。
+    fn run_strategy(mut s: impl Strategy) -> ricow_strategy::BacktestReport {
+        let cfg = strategy_config();
         let klines: Vec<Kline> = (1..=3).map(|d| kline(d, 100, 100)).collect();
         run_backtest(cfg, balance(100_000), &klines, &mut s, false)
     }
 
     /// 034 R1/R2: on_fill 返回的订单立即下单, 新成交在同一 bar 内继续派发。
     /// 买 → on_fill 返还市价卖 → 同 bar 卖成交 → on_fill(卖) 不再返还 → 恰 2 笔。
+    struct FillChain {
+        flag: bool,
+    }
+    impl Strategy for FillChain {
+        fn on_init(&mut self, _ctx: &mut dyn Context) {}
+        fn on_tick(&mut self, _ctx: &mut dyn Context) -> Vec<OrderRequest> {
+            if !self.flag {
+                self.flag = true;
+                return vec![OrderRequest::new_market("ETH", OrderSide::Buy, dec!(1))];
+            }
+            Vec::new()
+        }
+        fn on_fill(
+            &mut self,
+            _ctx: &mut dyn Context,
+            f: ricow_core::OrderFill,
+        ) -> Vec<OrderRequest> {
+            if f.side == OrderSide::Buy {
+                return vec![OrderRequest::new_market("ETH", OrderSide::Sell, f.fill_size)];
+            }
+            Vec::new()
+        }
+    }
+
     #[test]
     fn on_fill_orders_placed_and_chained_within_bar() {
-        let report = run_lua(
-            r#"
-            flag = false
-            function on_tick(ctx)
-                if not flag then
-                    flag = true
-                    return { { pair = "ETH", side = "buy", size = 1, order_type = "market" } }
-                end
-                return {}
-            end
-            function on_fill(ctx, f)
-                if f.side == "buy" then
-                    return { { pair = "ETH", side = "sell", size = f.fill_size, order_type = "market" } }
-                end
-                return {}
-            end
-        "#,
-        );
+        let report = run_strategy(FillChain { flag: false });
         assert_eq!(report.fills.len(), 2, "买+卖两笔, 卖单来自 on_fill 同 bar 返回");
         assert_eq!(report.fills[0].side, OrderSide::Buy);
         assert_eq!(report.fills[1].side, OrderSide::Sell);
@@ -703,23 +699,30 @@ mod tests {
 
     /// 034 R2 深度封顶: "成交即市价反手"的病态策略在 MAX_FILL_DECISION_DEPTH 处停止,
     /// 不死循环。首笔(on_tick)成交触发链: 深度 0..8 各派发一笔 = 恰 9 笔。
+    struct AlwaysFlip {
+        flag: bool,
+    }
+    impl Strategy for AlwaysFlip {
+        fn on_init(&mut self, _ctx: &mut dyn Context) {}
+        fn on_tick(&mut self, _ctx: &mut dyn Context) -> Vec<OrderRequest> {
+            if self.flag {
+                return Vec::new();
+            }
+            self.flag = true;
+            vec![OrderRequest::new_market("ETH", OrderSide::Buy, dec!(0.001))]
+        }
+        fn on_fill(
+            &mut self,
+            _ctx: &mut dyn Context,
+            _f: ricow_core::OrderFill,
+        ) -> Vec<OrderRequest> {
+            vec![OrderRequest::new_market("ETH", OrderSide::Buy, dec!(0.001))]
+        }
+    }
+
     #[test]
     fn on_fill_recursion_depth_is_capped() {
-        let report = run_lua(
-            r#"
-            flag = false
-            function on_tick(ctx)
-                if not flag then
-                    flag = true
-                    return { { pair = "ETH", side = "buy", size = 0.001, order_type = "market" } }
-                end
-                return {}
-            end
-            function on_fill(ctx, f)
-                return { { pair = "ETH", side = "buy", size = 0.001, order_type = "market" } }
-            end
-        "#,
-        );
+        let report = run_strategy(AlwaysFlip { flag: false });
         assert_eq!(
             report.fills.len() as u32,
             MAX_FILL_DECISION_DEPTH + 1,

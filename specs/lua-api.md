@@ -1,3 +1,6 @@
+> ⚠️ **已废弃(070, 2026-12-07)**: Lua 策略体系已整体删除(mlua 沙箱、编译门禁、`strategies/` 脚本与 exec 组件均下线; 策略改为 Rust 实现, 经 `StrategyResolver` 注册表装载)。
+> 本文件仅作**历史参考**保留, 不再维护; 新的策略/界面接口契约见 [specs/strategy-api.md](strategy-api.md)。
+
 # ricow Lua 策略编写规范
 
 > 本文档是 ricow 自定义策略的**唯一 API 规范**，供策略作者（含 AI 客户端）编写策略时阅读。

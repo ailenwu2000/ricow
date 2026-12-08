@@ -33,8 +33,8 @@
   <div class="card">
     <p style="margin:0 0 10px"><strong>纯本地 CLI。</strong>无云端依赖、无遥测、无自动更新。密钥与数据不出你的机器。</p>
     <ul style="margin:0">
-      <li><strong>单一二进制</strong> —— <code>ricow</code>,由 5 个 crate 的 Rust workspace 构建。</li>
-      <li><strong>策略用 Lua 写</strong>,跑在沙箱里(无 <code>os</code>/<code>io</code>/<code>require</code>/<code>loadstring</code>/<code>pcall</code>;每 tick 指令预算 100 万,内存 64&nbsp;MB)。</li>
+      <li><strong>单一二进制</strong> —— <code>ricow</code>,由 6 个 crate 的 Rust workspace 构建。</li>
+      <li><strong>策略是 Rust 原生代码</strong>,编译进二进制 —— 无脚本层、无沙箱;每个策略带机器可读清单(双语元数据 + 分组参数 schema)。</li>
       <li><strong>只有一个配置文件</strong>:<code>ricow.toml</code>(明文,永不入 git;Unix <code>0600</code>,Windows 仅当前用户 ACL)。</li>
       <li><strong>四档运行</strong>:回测 → Dry Run → demo(币安测试网真实下单) → 实盘(真实资金)。</li>
     </ul>
@@ -56,7 +56,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
   <table>
     <thead><tr><th>档位</th><th>命令</th><th>资金</th><th>前置</th></tr></thead>
     <tbody>
-      <tr><td>回测</td><td><code>ricow backtest --strategy linear_position_grid --pair ETHUSDT --days 30</code></td><td>无</td><td>零配置</td></tr>
+      <tr><td>回测</td><td><code>ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --param start_price=84.35</code></td><td>无</td><td>零配置</td></tr>
       <tr><td>Dry Run(本地虚拟撮合)</td><td><code>ricow start &lt;名字&gt;</code></td><td>无</td><td>零配置</td></tr>
       <tr><td>demo(币安测试网真实下单)</td><td><code>ricow start &lt;名字&gt; --demo</code></td><td>模拟资金</td><td><code>[exchange].demo_*</code></td></tr>
       <tr><td>实盘(主网真实资金)</td><td><code>live_enabled = true</code> + <code>ricow start &lt;名字&gt; --live --accept-risk</code></td><td>真实</td><td><code>[exchange].binance_*</code> + 首次风险确认 + Dry Run 时长门禁</td></tr>
@@ -66,22 +66,20 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
 </section>
 
 <section>
-  <h2>写你自己的策略</h2>
-  <p>策略是 Lua 脚本,通过引擎提供的接口驱动(<code>ctx</code>、<code>exec.*</code>)。推荐路径在落盘前先编译门禁 + 真实 K 线沙箱回测:</p>
-<pre><code>ricow create --name my_strategy --pair ETHUSDT --script my_strategy.lua   # 编译门禁 + 真实 K 线沙箱回测
-ricow approve                                                             # 由你在交互终端逐字确认
-ricow deploy &lt;preview_id&gt; --token &lt;token&gt;                                 # 落盘到 strategies/</code></pre>
-  <p class="note">内置策略: <code>strategies/spot/linear_position_grid.lua</code>(现货线性仓位网格),照它写即可。
-  完整 API 见 <a href="https://github.com/ailenwu2000/ricow/blob/main/specs/lua-api.md">specs/lua-api.md</a>。</p>
+  <h2>策略</h2>
+  <p>策略是实现 <code>Strategy</code> trait 的 Rust 类型,注册在内置 <code>ricow_strategies</code> crate 里、编译进二进制。可直跑,也可手写实例 TOML 交给 daemon 托管:</p>
+<pre><code>ricow run shannon_neutral_grid_futures --pair SOLUSDT --param start_price=84.35   # 直跑(Dry Run)
+ricow start &lt;名字&gt;    # daemon 托管实例($RICOW_ROOT/strategies/&lt;名字&gt;.toml)</code></pre>
+  <p class="note">内置策略: <code>shannon_neutral_grid_futures</code>(USDT-M 合约中性香农网格 —— 虚拟 1:1 账本、平衡价双向间距网格、方向 flag 间距放大、全仓清算模型)。
+  库 API 是策略开发者与界面开发者的唯一契约: <a href="https://github.com/ailenwu2000/ricow/blob/main/specs/strategy-api.md">specs/strategy-api.md</a>。</p>
 </section>
 
 <section>
   <h2>安全模型</h2>
   <ul>
     <li><strong>密钥只在本机。</strong>只有一个 <code>ricow.toml</code>(Unix <code>0600</code> / Windows 仅当前用户 ACL,已被 git 忽略);产品不代写密钥,也从不上传。</li>
-    <li><strong>实盘有多道门。</strong>策略必须声明 <code>live_enabled = true</code>;命令行须 <code>--live --accept-risk</code>,并有首次风险确认与 Dry Run 时长门禁。</li>
-    <li><strong>写实操作只能人来做。</strong>确认短语(部署 / 实盘 / 风险确认 / 停机)只认<em>你本人敲进去</em>的按键:助手可以登记一条待确认动作,但短语要在同一交互会话里逐字输入才生效 —— 管道、脚本、工具调用喂入的一律拒绝。</li>
-    <li><strong>助手永远拿不到写实工具。</strong>能问答、跑回测、查文档;要部署、启动或停止,必须"登记待确认 + 你本人逐字输入短语"两件事同时成立。</li>
+    <li><strong>实盘有多道门。</strong>实例 TOML 必须声明 <code>live_enabled = true</code>;命令行须 <code>--live --accept-risk</code>,并有首次风险确认与 Dry Run 时长门禁 —— 子进程内还会原样重跑一遍(双保险)。</li>
+    <li><strong>高危操作只能人来做。</strong>确认短语(每次实盘启动 <code>确认实盘 &lt;名字&gt;</code>;紧急停全部 <code>确认停止全部</code> / <code>确认停止全部并平仓</code>)只认<em>你本人在交互终端敲进去</em>的按键 —— 管道、脚本喂入的一律拒绝,裸 <code>y</code>/<code>yes</code>/回车也不算。</li>
   </ul>
 </section>
 
@@ -104,7 +102,7 @@ ricow deploy &lt;preview_id&gt; --token &lt;token&gt;                           
   <div class="grid">
     <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/README_zh.md">README(中文)</a><br><span class="note">构建 / 配置 / 四档运行 / 网络</span></div>
     <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/README.md">README (English)</a><br><span class="note">build, config, run modes, network</span></div>
-    <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/specs/lua-api.md">策略 API(Lua)</a><br><span class="note">ctx / exec.* / 执行模式</span></div>
+    <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/specs/strategy-api.md">策略 API(Rust)</a><br><span class="note">Strategy trait / 清单 / resolver / 引擎契约</span></div>
     <div class="card"><a href="https://github.com/ailenwu2000/ricow/blob/main/CONTRIBUTING.md">贡献指南</a><br><span class="note">构建、测试纪律、PR 流程</span></div>
   </div>
   <p class="note" style="margin-top:12px">问题与建议:<a href="https://github.com/ailenwu2000/ricow/issues">GitHub Issues</a>。

@@ -91,7 +91,7 @@ pub trait Context: Send {
         None
     }
     /// 当前 tick 时间 (UTC, 无前视: 回测 = 本 tick 已开盘 bar 的 open_time; 实盘 = 当前时刻)。
-    /// 默认无通道 (返回 None) → Lua `ctx:now()` 返回 nil, 策略需按 `if t then` 判断。
+    /// 默认无通道 (返回 None) → 策略需自行处理 `None` 分支。
     /// 用途: 盘中策略按"每日固定时刻"下单 (如美股开盘 1 小时后), 其余 tick 只估值。
     fn now_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         None
@@ -111,8 +111,8 @@ pub trait Context: Send {
 
     /// 高周期序列缓存的共享引用 (键 = `pair|tf`)。
     ///
-    /// Lua 快照 ([`crate::lua::LuaCtxData`]) 须为 `'static` (mlua UserData), 无法持有 `&dyn Context`,
-    /// 故指标 (atr_tf/ema_tf/close_tf) 改为由快照直接调 [`TfCache`] 的缓存 + 尾窗方法 —— 每根
+    /// 070 起 Rust 策略直接持有 `&dyn Context`; 此通道保留给需要跨 tick 共享缓存的实现
+    /// (指标 atr_tf/ema_tf/close_tf 由 [`TfCache`] 的缓存 + 尾窗方法支撑 —— 每根
     /// 高周期 bar 只算一次, 且尾窗裁剪避免对全量可见前缀做 O(n²) 重算 (2026-09-25 修回测性能)。
     /// 未预装 → None。默认无通道。
     fn tf_cache_ref(&self, _pair: &str, _tf: &str) -> Option<Arc<TfCache>> {
@@ -164,7 +164,7 @@ pub struct LiveContext {
     events: Option<Arc<EventWriter>>,
     /// 事件里如实标注的运行模式 (`dry_run` / `demo` / `live`); 未开启事件流时无意义。
     run_mode: String,
-    /// 实盘订单号单调计数器 (032): Lua 产出的下单请求 client_order_id 为空, 若原样注入归属前缀,
+    /// 实盘订单号单调计数器 (032): 策略产出的下单请求 client_order_id 为空, 若原样注入归属前缀,
     /// 则**同一 tick 批量挂单**(如网格重挂的买+卖两张)会拿到完全相同的 clientOrderId → 交易所拒
     /// `ClientOrderId is duplicated`。下单前给空 cid 打 `{毫秒}{seq}` 唯一戳, 保证批量内/跨重启都不撞。
     order_seq: u64,
@@ -503,7 +503,7 @@ fn net_position(long: Option<Position>, short: Option<Position>) -> Option<Posit
 /// 把一笔成交应用到 Dry Run 的**净仓**记录上 (纯函数, 便于单测), 返回该笔成交的**已实现盈亏**。
 ///
 /// 净仓不变式: `size > 0` 时 `side` = 当前持仓方向; `size == 0` 时无方向
-/// (下游 `lua::position_side_label` 按 `size <= 0` 报 `none`)。
+/// (下游成交回报按 `size <= 0` 报 `none`)。
 ///
 /// 分支语义:
 /// - 成交方向与持仓方向相反且持仓非空 → 平仓(可部分); 有剩余量则为**反手**, 按新方向建仓;
@@ -2398,7 +2398,7 @@ pair = "ETHUSDT"
     fn dryrun_cfg(market: &str, mode: &str) -> StrategyConfig {
         StrategyConfig {
             name: "t".into(),
-            strategy_type: "lua".into(),
+            strategy_type: "test".into(),
             enabled: true,
             exchange: "binance".into(),
             params: HashMap::new(),

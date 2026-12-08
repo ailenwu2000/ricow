@@ -8,9 +8,7 @@ use chrono::Utc;
 use clap::Args;
 use ricow_core::{Balance, CoreError, CoreResult};
 use ricow_engine::Engine;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use sha2::{Digest, Sha256};
 
 use crate::commands::{format_backtest_report, pad_display};
 use ricow_strategy::{BacktestParams, BacktestToml, ConfigValue, Context, StrategyConfig};
@@ -24,7 +22,7 @@ fn parse_ymd_ms(s: &str) -> CoreResult<i64> {
 
 #[derive(Args, Default)]
 pub struct BacktestArgs {
-    /// 策略 (内置策略 id 或已部署策略名; 内置策略与中文名见 `ricow ai` 的 list_templates 或 Web 策略面板; exec API 见 specs/lua-api.md)
+    /// 策略 (内置策略 id 或已部署实例名; 内置策略与中文名见 `ricow list` / strategies::catalog)
     #[arg(long)]
     pub strategy: String,
     /// 交易对 (TOML 策略已含 pair 时可省略; 直跑模式必填)
@@ -49,9 +47,6 @@ pub struct BacktestArgs {
     /// 等价性对照 (现货策略 vs 期货只多头) 必须喂同一序列才能逐笔对齐 (032)。
     #[arg(long = "klines-market")]
     pub klines_market: Option<String>,
-    /// lua 脚本路径 (strategy=lua 时必填)
-    #[arg(long)]
-    pub script: Option<String>,
     /// 策略参数透传, 格式 key=value (可重复)
     #[arg(long = "param")]
     pub params: Vec<String>,
@@ -124,7 +119,7 @@ pub(crate) fn parse_param(s: &str) -> Option<(String, ConfigValue)> {
         return None;
     }
     let value = value.trim();
-    // true/false(不区分大小写)→ Boolean: Lua 侧 ctx:config_bool 只认 ConfigValue::Boolean,
+    // true/false(不区分大小写)→ Boolean: 策略侧 config_bool 只认 ConfigValue::Boolean,
     // 若落到 String 就会恒读成 false(2026-09-18 踩坑: `--param enter_at_start=true` 不生效)。
     let cv = match value.to_ascii_lowercase().as_str() {
         "true" => ConfigValue::Boolean(true),
@@ -137,87 +132,14 @@ pub(crate) fn parse_param(s: &str) -> Option<(String, ConfigValue)> {
     Some((key, cv))
 }
 
-/// Web 指标卡结构化摘要 (P0-2/P1-6): 与文本报告同一份 [`ricow_strategy::BacktestReport`],
-/// 只做标量投影 —— 前端不再解析报告文本。Decimal 一律转 f64 (展示用, 非清算口径)。
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct MetricsSummary {
-    pub pair: String,
-    pub interval: String,
-    pub days: u32,
-    pub is_futures: bool,
-    pub total_bars: usize,
-    pub total_trades: u64,
-    pub rejected_count: u64,
-    pub net_pnl: f64,
-    pub total_fees: f64,
-    /// 039: 已实现盈亏 (未扣手续费)。前端用它给平仓明细表做"求和 == 已实现盈亏"的一致性副标。
-    pub realized_pnl: f64,
-    /// 039: 平仓事件总次数 (明细表可能被截断, 用它如实报数)。
-    pub closed_trades_total: u64,
-    pub win_rate: f64,
-    pub max_drawdown_pct: f64,
-    pub equity_change_pct: f64,
-    pub benchmark_return_pct: Option<f64>,
-    pub benchmark_max_drawdown_pct: Option<f64>,
-    pub annual_return_pct: Option<f64>,
-    pub annual_volatility_pct: Option<f64>,
-    pub sharpe: Option<f64>,
-    pub sortino: Option<f64>,
-    pub calmar: Option<f64>,
-    pub profit_factor: Option<f64>,
-    pub turnover_ratio: f64,
-    pub final_equity: f64,
-    pub initial_cash: f64,
-    pub data_source: String,
-    pub fee_ratio_pct: f64,
-}
-
-impl BacktestOutcome {
-    pub(crate) fn metrics(&self) -> MetricsSummary {
-        let r = &self.report;
-        MetricsSummary {
-            pair: self.pair.clone(),
-            interval: self.interval.clone(),
-            days: self.days,
-            is_futures: self.is_futures,
-            total_bars: r.total_bars,
-            total_trades: r.total_trades,
-            rejected_count: r.rejected_count,
-            net_pnl: r.net_pnl.to_f64().unwrap_or(0.0),
-            total_fees: r.total_fees.to_f64().unwrap_or(0.0),
-            realized_pnl: r.realized_pnl.to_f64().unwrap_or(0.0),
-            closed_trades_total: r.closed_trades_total,
-            win_rate: r.win_rate,
-            max_drawdown_pct: r.max_drawdown.to_f64().unwrap_or(0.0) * 100.0,
-            equity_change_pct: r.equity_change_pct,
-            benchmark_return_pct: r.benchmark_return_pct,
-            benchmark_max_drawdown_pct: r
-                .benchmark_max_drawdown
-                .and_then(|v| v.to_f64())
-                .map(|v| v * 100.0),
-            annual_return_pct: r.annual_return.map(|v| v * 100.0),
-            annual_volatility_pct: r.annual_volatility.map(|v| v * 100.0),
-            sharpe: r.sharpe,
-            sortino: r.sortino,
-            calmar: r.calmar,
-            profit_factor: r.profit_factor,
-            turnover_ratio: r.turnover_ratio,
-            final_equity: r.final_equity.to_f64().unwrap_or(0.0),
-            initial_cash: self.initial_cash.to_f64().unwrap_or(0.0),
-            data_source: self.data_source.clone(),
-            fee_ratio_pct: r.fee_ratio.to_f64().unwrap_or(0.0) * 100.0,
-        }
-    }
-}
-
-/// 回测的「解析后执行输入」(032 US3 T025): CLI `ricow backtest` 与 Web 异步回测作业
-/// (`POST /api/backtest`) 先各自把入参组装成本结构, 再调**同一个** [`run_backtest_core`],
-/// 保证页面与命令行的 K 线拉取/预热/撮合/报告口径零分叉 (FR-019, 报告唯一来源 format_backtest_report)。
+/// 回测的「解析后执行输入」(032 US3 T025): CLI `ricow backtest` 各入口把入参组装成
+/// 本结构, 再调**同一个** [`run_backtest_core`], 保证单次回测与敏感性扫描的
+/// K 线拉取/预热/撮合/报告口径零分叉 (报告唯一来源 format_backtest_report)。
 #[derive(Debug, Clone)]
 pub(crate) struct BacktestRunSpec {
-    /// 数据目录(定位 `strategies/<name>.toml`; CLI=project_root, Web=WebState.root)。
+    /// 数据目录(定位实例 TOML `strategies/<name>.toml`; CLI=project_root)。
     pub(crate) root: PathBuf,
-    /// 策略: 已部署策略名/内置 id(命中实例 TOML)或可直跑的内置类型名 / "lua"。
+    /// 策略: 已部署实例名/内置 id(命中实例 TOML)或可直跑的注册表内置 id。
     pub(crate) strategy: String,
     /// 交易对(TOML 已含 pair 时可缺省; 直跑模式必填)。
     pub(crate) pair: Option<String>,
@@ -233,19 +155,8 @@ pub(crate) struct BacktestRunSpec {
     pub(crate) market: Option<String>,
     /// 持仓模式 one-way|hedge(None=随策略 TOML / one-way)。
     pub(crate) position_mode: Option<String>,
-    /// 策略参数覆盖(已按类型解析; CLI 来自 key=value, Web 来自 JSON)。
+    /// 策略参数覆盖(已按类型解析; CLI 来自 key=value)。
     pub(crate) params: HashMap<String, ConfigValue>,
-    /// 直跑 lua 模式的脚本路径(仅 CLI `--script`; Web 首期不提供)。
-    pub(crate) script_path: Option<PathBuf>,
-    /// 054 P1: **内存 Lua 代码**直跑 —— 给 AI 生成后**尚未落盘**的代码做验证回测。
-    ///
-    /// `Some` 时**不再**按 `strategy` 去磁盘找 `strategies/<name>.toml`, 而是用
-    /// [`ricow_engine::create_strategy`] 现场编译(与 Web 保存端点**同一道编译门禁**),
-    /// 于是"先验证、再落盘"与"落盘后回测"走的是**同一套** K 线拉取 / 预热 / 撮合 / 报告口径。
-    ///
-    /// 刻意不做成"先落盘再回测": 那样用户会先看到一个未经任何历史检验的策略文件,
-    /// 删不删都别扭(审计 #1)。
-    pub(crate) raw_code: Option<String>,
     // ---- 回测参数三层覆盖的最上层 (None=不覆盖, 见 specs/backtest.md §三) ----
     /// maker/taker 手续费同设 (bps)。
     pub(crate) fee: Option<f64>,
@@ -291,7 +202,6 @@ impl BacktestRunSpec {
             start,
             end,
             interval,
-            script,
             params,
             fee,
             fee_maker,
@@ -332,8 +242,6 @@ impl BacktestRunSpec {
             market,
             position_mode,
             params: overrides,
-            script_path: script.map(PathBuf::from),
-            raw_code: None,
             fee,
             fee_maker,
             fee_taker,
@@ -353,7 +261,7 @@ impl BacktestRunSpec {
         }
     }
 
-    /// 组装回测参数三层覆盖表(原 `apply_backtest_cli` 的映射段; CLI/Web 共用, 不重复)。
+    /// 组装回测参数三层覆盖表(原 `apply_backtest_cli` 的映射段)。
     fn backtest_overrides(&self) -> BacktestToml {
         let mut ov = BacktestToml::default();
         if let Some(v) = self.fee {
@@ -398,17 +306,16 @@ impl BacktestRunSpec {
 }
 
 /// 构造回测配置(可注入数据目录): 命中 `<root>/strategies/<name>.toml` → TOML 加载并叠加
-/// 参数覆盖; 未命中 → 内置类型直跑(pair 必填; `strategy=lua` 时读 script_path 文件)。
+/// 参数覆盖; 未命中 → 内置策略 id 直跑 (070: 策略本体在 `ricow_strategies` 注册表, pair 必填)。
 ///
-/// 引擎/CLI 生产代码不写死任何策略参数名(`pair`/`script`/`interval` 为通用键豁免)。
+/// 引擎/CLI 生产代码不写死任何策略参数名(`pair`/`interval` 为通用键豁免)。
 fn load_run_config(
     root: &Path,
     strategy: &str,
     pair: Option<&str>,
-    script_path: Option<&Path>,
     overrides: HashMap<String, ConfigValue>,
 ) -> CoreResult<StrategyConfig> {
-    let strategies_dir = crate::commands::ensure_strategies_dir_in(root)?;
+    let strategies_dir = root.join("strategies");
     let toml_path = strategies_dir.join(format!("{strategy}.toml"));
     if toml_path.exists() {
         let mut config = crate::commands::load_strategy_toml(&strategies_dir, strategy)?;
@@ -416,35 +323,28 @@ fn load_run_config(
         return Ok(config);
     }
 
-    // #020: 错策略名不冒"unsupported strategy" —— 未命中 TOML 且不是可直跑 id(lua/目录内策略)
-    // 时, 如实报不存在并列出可用策略名 (与 --strategy 帮助同源: strategies::catalog)。
-    if strategy != "lua" && crate::commands::templates::find(strategy).is_none() {
-        let mut names = crate::commands::templates::names();
+    // #020: 错策略名不冒"unsupported strategy" —— 未命中 TOML 且不是注册表内置 id 时,
+    // 如实报不存在并列出可用策略名 (与 --strategy 帮助同源: strategies::catalog)。
+    if ricow_strategies::find(strategy).is_none() {
+        let mut names = crate::strategies::catalog::ids();
         names.sort();
         return Err(CoreError::InvalidArgument(format!(
-            "策略 {strategy} 不存在: strategies/{strategy}.toml 不存在, 也不是内置模板 id。\
-             可用策略({}): {} (说明与参数见 Web 策略面板或 `ricow ai` 的 list_templates)",
+            "策略 {strategy} 不存在: strategies/{strategy}.toml 不存在, 也不是内置策略 id。\
+             可用策略({}): {}",
             names.len(),
             names.join(", ")
         )));
     }
 
-    // 直跑模式: 只传运行环境信息(pair)与 lua 脚本; 参数全部由 Lua 自己的 fallback 默认决定。
+    // 直跑模式: 只传运行环境信息(pair); 策略参数由 manifest 默认 + --param 覆盖决定。
     let pair = pair.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
         CoreError::InvalidArgument("直跑模式需要 --pair <pair> (或使用已部署策略名)".into())
     })?;
     let mut params: HashMap<String, ConfigValue> = HashMap::new();
     params.insert("pair".into(), ConfigValue::String(pair.to_string()));
-    if strategy == "lua" {
-        let script = script_path
-            .ok_or_else(|| CoreError::InvalidArgument("lua 策略需要 --script <path>".into()))?;
-        let code = std::fs::read_to_string(script)
-            .map_err(|e| CoreError::InvalidArgument(format!("读取脚本失败: {e}")))?;
-        params.insert("script".into(), ConfigValue::String(code));
-    }
     params.extend(overrides);
 
-    crate::commands::resolve_builtin_script(StrategyConfig {
+    crate::commands::resolve_builtin(StrategyConfig {
         name: format!("{strategy}-{pair}"),
         strategy_type: strategy.to_string(),
         enabled: true,
@@ -475,7 +375,6 @@ fn resolve_config(args: &BacktestArgs) -> CoreResult<StrategyConfig> {
         &crate::commands::project_root(),
         &args.strategy,
         args.pair.as_deref(),
-        args.script.as_deref().map(Path::new),
         overrides,
     )
 }
@@ -483,7 +382,7 @@ fn resolve_config(args: &BacktestArgs) -> CoreResult<StrategyConfig> {
 /// 回测参数三层覆盖 (内置默认 < 策略 TOML [backtest] < 调用方覆盖, 见 specs/backtest.md
 /// §三): resolve 出全量有效值, futures 校验杠杆 (方案 A + L3), 把覆盖写回 config.params
 /// (BacktestContext::new 内 resolve 后 params 池同名键覆盖生效 — 单次回测覆盖全链路)。
-/// 单标的与 bs_momentum 组合入口共用 (2026-09-09 抽离; 032 T025 改为吃已组装的覆盖表, CLI/Web 共用)。
+/// 单标的与 bs_momentum 组合入口共用 (2026-09-09 抽离; 032 T025 改为吃已组装的覆盖表)。
 fn apply_backtest_overrides(
     ov: BacktestToml,
     config: &mut StrategyConfig,
@@ -510,7 +409,7 @@ fn apply_backtest_overrides(
     config.params.insert("mmr_pct".into(), ConfigValue::Float(params.mmr_pct));
     config.params.insert("funding_rate_8h".into(), ConfigValue::Float(params.funding_rate_8h));
     // 交易所相关回测项: 三层合并结果 (CLI 覆盖 > TOML 声明) 按名写回 params 池,
-    // 引擎 resolve 时 params 池同名 key 优先 —— 单次覆盖全链路生效; 未声明不写 (Lua 兜底)。
+    // 引擎 resolve 时 params 池同名 key 优先 —— 单次覆盖全链路生效; 未声明不写 (策略侧兜底默认)。
     if let Some(v) = params.fee_side {
         config.params.insert("fee_side".into(), ConfigValue::Float(v));
     }
@@ -548,64 +447,7 @@ pub(crate) struct BacktestOutcome {
     pub(crate) strategy: String,
     /// 导出目录 (None = 不导出; 由 `--export-dir` 传入)。
     pub(crate) export_dir: Option<String>,
-    // ---- Web 可视化数据 (P0-2): 与净值曲线同窗对齐, 供回测作业回结构化图表 ----
-    /// 每根 bar 的收盘价 (f64; 与 `close_times_ms` 一一对应)。
-    pub(crate) closes: Vec<f64>,
-    /// 每根 bar 的 close_time 毫秒 (epoch; 价格轴时间戳)。
-    pub(crate) close_times_ms: Vec<i64>,
 }
-
-/// Web 回测图表的单笔成交标记 (P0-2)。
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct ChartFill {
-    /// 成交时刻 epoch 毫秒。
-    pub t: i64,
-    pub price: f64,
-    pub size: f64,
-    /// "buy" / "sell"。
-    pub side: String,
-}
-
-/// Web 回测图表的单条平仓事件 (039 FR-7): 与指标卡的胜率/已实现盈亏同源。
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct ChartClosed {
-    /// 平仓时刻 epoch 毫秒 (回测 = 该 bar 的收盘时刻)。
-    pub t: i64,
-    /// 本次平仓的已实现盈亏 (quote 计价, 未扣手续费)。
-    pub pnl: f64,
-}
-
-/// Web 回测图表数据 (P0-2): 价格轴 = 评测窗口内每根 bar 的收盘价, 权益轴 = 同一批 bar 的
-/// 收盘估值 (**不含**曲线初始现金点)。`times`/`price`/`equity`/`benchmark`/`drawdown` 五条序列
-/// 等长且逐点同刻 —— 前端可直接按下标配对绘制。时间轴统一 epoch 毫秒; 点数超限时按同一步长
-/// 抽稀 (五条同步, 保对齐)。
-///
-/// 039 增补三条派生序列, 全部**在全分辨率上算完再抽稀**(路径相关的量不能对抽稀结果重算):
-/// - `benchmark`: 买入持有对照 (口径 = 023 指标卡 `benchmark_return_pct`, 建仓前为 `None` 空白);
-/// - `drawdown`: 逐点回撤 (≤ 0, 0 在峰值; 最小值 = 报告的最大回撤);
-/// - `closed`: 平仓事件明细 + 总条数 (明细超 [`CHART_MAX_CLOSED`] 时截断, 由 `closed_total` 报数)。
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct BacktestChart {
-    pub times: Vec<i64>,
-    pub price: Vec<f64>,
-    pub equity: Vec<f64>,
-    /// 买入持有对照金额: 与 `times` 等长, 建仓前为 `None` (前端画成空白段, 不画 0)。
-    pub benchmark: Vec<Option<f64>>,
-    /// 逐点回撤 (比率, ≤ 0): `(权益 − 历史峰值) / 峰值`。
-    pub drawdown: Vec<f64>,
-    pub fills: Vec<ChartFill>,
-    /// 平仓事件明细 (按时间升序; 只保最近 [`CHART_MAX_CLOSED`] 条)。
-    pub closed: Vec<ChartClosed>,
-    /// 平仓事件**总**条数: 大于 `closed.len()` 时前端必须明说"仅显示最近 N 条"。
-    pub closed_total: u64,
-}
-
-/// 曲线抽稀上限 (点): 超过按整步抽稀, 覆盖 3650 天 1m 的极端窗口也不至于拖垮前端。
-const CHART_MAX_POINTS: usize = 2000;
-/// 成交标记上限: 超长回测的成交清单只保前 N 笔 (表格另见报告文本)。
-const CHART_MAX_FILLS: usize = 1000;
-/// 平仓明细上限 (039): 与引擎侧 `MAX_CLOSED_TRADES` 同量级 —— 这里再兜一层, 防上游放宽后前端被撑爆。
-const CHART_MAX_CLOSED: usize = 1000;
 
 /// 本地 K 线缓存的保留期 (天, 审计 资源-4): 早于该天数的缓存行在回填后清理。
 ///
@@ -639,194 +481,6 @@ fn check_bar_budget(limit: u32, days: u32, interval: &str) -> CoreResult<()> {
 }
 
 impl BacktestOutcome {
-    /// 抽稀一维序列 (保首尾): `stride` = 1 时原样返回。
-    fn downsample(v: &[f64], stride: usize) -> Vec<f64> {
-        if stride <= 1 {
-            return v.to_vec();
-        }
-        let mut out: Vec<f64> = v.iter().step_by(stride).copied().collect();
-        // 末点强制保留 (与另一条曲线的末点对齐语义一致)。
-        if !(v.len() - 1).is_multiple_of(stride) {
-            out.push(v[v.len() - 1]);
-        }
-        out
-    }
-
-    /// 组装 Web 可视化数据 (纯转换, 不重跑回测)。
-    ///
-    /// 对齐口径 (2026-10-05 实测修正): 引擎的 `klines` 是 `[前端预热段] + [评测窗口]` ——
-    /// 预热段 (实测 1h×30d = 24 根) 只用于初始化指标, **不产生估值点**; `report.total_bars`
-    /// = 评测窗口 bar 数。因此价格/时间必须从**尾部**取 `total_bars` 根, 再与净值曲线逐点对齐;
-    /// 若从首部取, 价格会比权益早 24 根 (曲线画出来是错的)。
-    pub(crate) fn chart(&self) -> BacktestChart {
-        let (times, price, equity) = Self::align_window(
-            self.report.total_bars,
-            &self.closes,
-            &self.close_times_ms,
-            &self.report.equity_curve,
-        );
-        let n = times.len();
-        let stride = if n == 0 { 1 } else { n.div_ceil(CHART_MAX_POINTS) };
-        // 039: 两条派生序列都在**全分辨率**窗口上算 (抽稀在最后统一做)。
-        let benchmark = Self::benchmark_series(
-            &times,
-            &price,
-            self.report.benchmark_entry_time,
-            self.report.benchmark_entry_price,
-            self.report.entry_equity,
-        );
-        let drawdown = Self::drawdown_series(&equity);
-        let fills = self
-            .report
-            .fills
-            .iter()
-            .take(CHART_MAX_FILLS)
-            .filter_map(|f| {
-                Some(ChartFill {
-                    t: f.timestamp.timestamp_millis(),
-                    price: f.fill_price.to_f64()?,
-                    size: f.fill_size.to_f64()?,
-                    side: match f.side {
-                        ricow_core::OrderSide::Buy => "buy".into(),
-                        ricow_core::OrderSide::Sell => "sell".into(),
-                    },
-                })
-            })
-            .collect();
-        // 平仓明细: 引擎侧已按"保最近"裁过一次, 这里同规则再兜一层 (截断由 closed_total 报数)。
-        let closed_all = &self.report.closed_trades;
-        let closed: Vec<ChartClosed> = closed_all
-            .iter()
-            .rev()
-            .take(CHART_MAX_CLOSED)
-            .rev()
-            .filter_map(|c| {
-                Some(ChartClosed { t: c.time.timestamp_millis(), pnl: c.pnl.to_f64()? })
-            })
-            .collect();
-        BacktestChart {
-            times: Self::downsample_i64(&times, stride),
-            price: Self::downsample(&price, stride),
-            equity: Self::downsample(&equity, stride),
-            benchmark: Self::downsample_opt(&benchmark, stride),
-            drawdown: Self::downsample(&drawdown, stride),
-            fills,
-            closed,
-            closed_total: self.report.closed_trades_total,
-        }
-    }
-
-    /// 买入持有对照序列 (039 FR-5, 纯函数): 与指标卡 `benchmark_return_pct` **同一口径** ——
-    /// 以**首次成交价** `entry_price` 买入、`entry_equity` 为本金, 持有到窗口末。
-    ///
-    /// - 建仓时刻之前的点 = `None` (前端画空白段; 策略建仓前的空仓期不计入对照, 与 023 注释一致);
-    /// - 三个入参任一缺失 (窗口内从未成交) → 整条 `None` (与指标卡 `None` 一致, 不编造);
-    /// - 价格非有限或 ≤ 0 → 该点 `None` (不产出 inf/NaN 喂给图表库)。
-    fn benchmark_series(
-        times_ms: &[i64],
-        price: &[f64],
-        entry_time: Option<chrono::DateTime<chrono::Utc>>,
-        entry_price: Option<Decimal>,
-        entry_equity: Option<Decimal>,
-    ) -> Vec<Option<f64>> {
-        let n = times_ms.len().min(price.len());
-        let (Some(entry_time), Some(p0), Some(e0)) = (entry_time, entry_price, entry_equity) else {
-            return vec![None; n];
-        };
-        let (Some(p0), Some(e0)) = (p0.to_f64(), e0.to_f64()) else {
-            return vec![None; n];
-        };
-        if !(p0.is_finite() && p0 > 0.0 && e0.is_finite()) {
-            return vec![None; n];
-        }
-        let entry_ms = entry_time.timestamp_millis();
-        (0..n)
-            .map(|i| {
-                if times_ms[i] < entry_ms {
-                    return None;
-                }
-                let v = e0 * price[i] / p0;
-                if v.is_finite() {
-                    Some(v)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// 逐点回撤序列 (039 FR-6, 纯函数): `(权益 − 历史峰值) / 峰值`, 峰值处为 0, 其余 ≤ 0。
-    ///
-    /// 与标量 `pnl::max_drawdown` 同口径 (同一"峰值→当前"定义), 故 `min(序列) == −最大回撤`;
-    /// 必须喂**全分辨率**净值曲线 —— 对抽稀后的曲线重算会低估 (最深处常落在被抽掉的点上)。
-    fn drawdown_series(equity: &[f64]) -> Vec<f64> {
-        let mut peak = 0.0f64;
-        equity
-            .iter()
-            .map(|&e| {
-                if e > peak {
-                    peak = e;
-                }
-                if peak > 0.0 {
-                    (e - peak) / peak
-                } else {
-                    0.0
-                }
-            })
-            .collect()
-    }
-
-    /// 把引擎原始序列对齐成「同刻等长」三序列 (纯函数, 便于单测)。
-    ///
-    /// 口径: 引擎给出 `[前端预热段] + [评测窗口]` 的 `closes/times`, 而 `equity_curve`
-    /// 只覆盖评测窗口且**含首点初始现金** (`= [初始] + 逐 bar 估值`)。于是:
-    /// - 窗口 bar 数 `n = min(total_bars, 可画点数, equity.len()-1)`;
-    /// - 跳前端预热段 `skip = n_price - n`;
-    /// - `equity` 丢初始点, 取 `[1..=n]`, 与价格窗口逐点同刻。
-    ///
-    /// 返回 `(times, price, equity)`, 三者恒等长 `n` (退化时可为 0)。
-    fn align_window(
-        total_bars: usize,
-        closes: &[f64],
-        close_times_ms: &[i64],
-        equity_curve: &[Decimal],
-    ) -> (Vec<i64>, Vec<f64>, Vec<f64>) {
-        let n_price = closes.len().min(close_times_ms.len());
-        let n = total_bars.min(n_price).min(equity_curve.len().saturating_sub(1));
-        if n == 0 {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-        let skip = n_price - n; // 跳过前端预热段
-        let times = close_times_ms[skip..skip + n].to_vec();
-        let price = closes[skip..skip + n].to_vec();
-        let equity = equity_curve[1..=n].iter().map(|v| v.to_f64().unwrap_or(0.0)).collect();
-        (times, price, equity)
-    }
-
-    /// i64 版抽稀 (与 [`Self::downsample`] 同规则, 保首尾)。
-    fn downsample_i64(v: &[i64], stride: usize) -> Vec<i64> {
-        if stride <= 1 {
-            return v.to_vec();
-        }
-        let mut out: Vec<i64> = v.iter().step_by(stride).copied().collect();
-        if !(v.len() - 1).is_multiple_of(stride) {
-            out.push(v[v.len() - 1]);
-        }
-        out
-    }
-
-    /// Option 版抽稀 (039): 与 [`Self::downsample`] 同规则, `None`(空白段)原样透传 ——
-    /// 基准线建仓前是空白, 若在这里被压成 0 会凭空造出一段"本金线"。
-    fn downsample_opt(v: &[Option<f64>], stride: usize) -> Vec<Option<f64>> {
-        if stride <= 1 {
-            return v.to_vec();
-        }
-        let mut out: Vec<Option<f64>> = v.iter().step_by(stride).copied().collect();
-        if !(v.len() - 1).is_multiple_of(stride) {
-            out.push(v[v.len() - 1]);
-        }
-        out
-    }
 
     /// 报告标题 (单一口径: 回测正文与敏感性表头都从这里取)。
     pub(crate) fn header(&self, strategy: &str) -> String {
@@ -868,7 +522,7 @@ impl BacktestOutcome {
     }
 }
 
-/// 在同步 CPU 段(见审反复核 B11)尽量不占住 axum worker: 多线程运行时用 `tokio::task::block_in_place`
+/// 在同步 CPU 段(见审反复核 B11)尽量不占住当前 worker: 多线程运行时用 `tokio::task::block_in_place`
 /// 把本 worker 上的其他任务挪到别处, 当前线程运行时(测试)直接内联执行。
 ///
 /// **必须按 flavor 分支**: `block_in_place` 在 `current_thread` 运行时上会 panic,
@@ -885,7 +539,7 @@ fn block_in_place_if_multithread<R>(f: impl FnOnce() -> R) -> R {
 /// 回测内核 (032 T025): 窗口计算 → 装载策略(TOML/直跑)→ 三层回测参数 → warmup 声明收集 →
 /// 分页拉 K 线(与 CLI 同一数据源, 035 起优先命中本地缓存)→ 引擎撮合 → 结构化结果。
 ///
-/// CLI(`run_backtest`)与 Web 异步作业(`web::backtest_jobs`)共用本函数; 不含任何 stdout。
+/// 各回测入口(`run` / 组合回测 / 敏感性扫描)共用本函数; 不含任何 stdout。
 /// 报告文本、run card 落盘、敏感性扫描都建立在本函数之上 ([`BacktestOutcome`])。
 pub(crate) async fn run_backtest_inner(spec: &BacktestRunSpec) -> CoreResult<BacktestOutcome> {
     // 分阶段计时 (性能诊断, stderr): 配置 / 声明 / 拉数 / 引擎回放。
@@ -926,27 +580,14 @@ pub(crate) async fn run_backtest_inner(spec: &BacktestRunSpec) -> CoreResult<Bac
     check_bar_budget(limit, days, &interval)?;
 
     let exchange = crate::commands::bn_exchange()?;
-    // 054 P1: 内存代码直跑(AI 生成后未落盘的验证)。编译门禁就在这里 —— 与 Web 保存端点同一个
-    // `create_strategy`, 不通过即退出(不拉 K 线、不产生 run card)。
-    let mut config = match spec.raw_code.as_deref() {
-        Some(code) => {
-            let pair =
-                spec.pair.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                    CoreError::InvalidArgument("内存代码回测需要显式给出 pair(交易对)".into())
-                })?;
-            ricow_engine::create_strategy(&spec.strategy, code, pair, spec.params.clone())
-                .map_err(CoreError::InvalidArgument)?
-        }
-        None => load_run_config(
-            &spec.root,
-            &spec.strategy,
-            spec.pair.as_deref(),
-            spec.script_path.as_deref(),
-            spec.params.clone(),
-        )?,
-    };
+    let mut config = load_run_config(
+        &spec.root,
+        &spec.strategy,
+        spec.pair.as_deref(),
+        spec.params.clone(),
+    )?;
     // 覆盖 market/position_mode (三层最上层; market 同时决定数据源分支, 见下)。
-    // CLI 文案保持 "--market/--position-mode" 原样(终端输出逐字不变); Web 层在发起前已先拦非法值。
+    // CLI 文案保持 "--market/--position-mode" 原样(终端输出逐字不变)。
     if let Some(m) = &spec.market {
         if m != "spot" && m != "futures" {
             return Err(CoreError::InvalidArgument(format!(
@@ -968,7 +609,7 @@ pub(crate) async fn run_backtest_inner(spec: &BacktestRunSpec) -> CoreResult<Bac
     // --interval 是主时钟粒度(通用配置, 与 pair 同类): 写入 params 供策略 need_klines("primary", ...)
     // 声明使用。用户显式 --param interval 优先(不覆盖)。若不写, 策略 primary 声明会 fallback "1h",
     // 与 --interval 拉的 K 线粒度错位 → warmup 换算错 → 高周期指标永不就绪(实测 0 成交)。
-    // 清单默认值注入 (032 B) 在 resolve_builtin_script 里先落了 interval 默认 → CLI **显式**给出的
+    // 清单默认值注入 (032 B) 在 resolve_builtin 里先落了 interval 默认 → CLI **显式**给出的
     // --interval 必须再覆盖它 (CLI 运行时配置 > 清单展示默认; 实测 2026-09-26: 不覆盖则
     // `--interval 1m` 被清单 "1h" 压制, 回测按 1h 拉线)。
     if spec.interval_explicit {
@@ -1015,13 +656,13 @@ pub(crate) async fn run_backtest_inner(spec: &BacktestRunSpec) -> CoreResult<Bac
         config.params.insert("pair".into(), ConfigValue::String(pair));
     }
     let pair = config.get_str("pair").unwrap().to_string();
-    // #010: 默认只接受视野内交易对(默认仅股票类, [market] show_all_pairs 放开)。
-    // 越界与拼错都在拉 K 线**之前**拒绝 —— 不给交易所原始 400 报文 (#20 的 pair 分支)。
-    crate::commands::pairs::ensure_pair_in_scope(&spec.root, &pair, &config.market).await?;
-    // 数据源分支 (三层配置的 market 决定, specs/backtest.md §五): 合约用 fapi 公共数据源,
-    // 现货沿用交易所客户端。K 线 JSON 同构, 直接喂同一回测引擎。
     // 数据源市场: 默认跟随策略 market; --klines-market 仅解耦拉数 (策略/引擎语义不变)。
     let kline_market = spec.klines_market.as_deref().unwrap_or(&config.market);
+    // #010: 默认只接受视野内交易对(默认仅股票类, [market] show_all_pairs 放开)。
+    // 越界与拼错都在拉 K 线**之前**拒绝 —— 不给交易所原始 400 报文 (#20 的 pair 分支)。
+    // 视野按**数据源市场**校验: 合约策略用现货 bStock 价 feed 回测是支持场景,
+    // 按策略市场查会误拒 (实盘 run 路径仍按策略市场查)。
+    crate::commands::pairs::ensure_pair_in_scope(&spec.root, &pair, kline_market).await?;
     let fapi = if kline_market == "futures" {
         let f = ricow_binance::FuturesDataClient::new()?;
         // MMR 元数据: 调用方未显式给 mmr_pct 时, 按 symbol 查内置首档表 (exchangeInfo 公共值不可靠,
@@ -1185,31 +826,26 @@ pub(crate) async fn run_backtest_inner(spec: &BacktestRunSpec) -> CoreResult<Bac
     // (D3: 此前打印恒 2.5, mmr_pct/TOML 覆盖不反映。)
     let effective_mmr_pct = config.get_f64("mmr_pct").unwrap_or(1.0);
     // 035: run card 的策略/参数快照须在 config move 进引擎前采集。
+    // 070: 策略源码随 `ricow_strategies` crate 编译进二进制, 脚本通道下线 → 恒记 none/0。
     let card_strategy = RunCardStrategy {
         name: spec.strategy.clone(),
         kind: config.strategy_type.clone(),
-        source_sha256: config
-            .get_str("script")
-            .map(|s| sha256_hex(s.as_bytes()))
-            .unwrap_or_else(|| "none".to_string()),
-        source_bytes: config.get_str("script").map(str::len).unwrap_or(0),
+        source_sha256: "none".to_string(),
+        source_bytes: 0,
     };
     let card_params = params_json(&config);
     let card_window_meta = (config.market.clone(), config.position_mode.clone());
-    // Web 可视化数据 (P0-2): bar 收盘价与收盘时刻 (与净值曲线同窗对齐)。
-    let closes: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
-    let close_times_ms: Vec<i64> = klines.iter().map(|k| k.close_time.timestamp_millis()).collect();
     let t_engine0 = t_total.elapsed();
-    // 051 复核 B11: 引擎回放是**纯同步 CPU 段**(重采样 / 撮合 / Lua 决策, 段内无 await),
-    // 直接放在 async fn 里会占住 axum 的 worker 线程 —— 并发寻优(最多 100 组 × 长窗口)时可能
-    // 拖慢同进程的其他端点。生产运行时是 `#[tokio::main]` 多线程, 用 `block_in_place` 把本 worker
+    // 051 复核 B11: 引擎回放是**纯同步 CPU 段**(重采样 / 撮合 / 策略决策, 段内无 await),
+    // 直接放在 async fn 里会占住当前 worker 线程 —— 并发寻优(最多 100 组 × 长窗口)时可能
+    // 拖慢同进程的其他任务。生产运行时是 `#[tokio::main]` 多线程, 用 `block_in_place` 把本 worker
     // 上的其他任务挪走; 当前线程运行时(`#[tokio::test]` 默认)上 `block_in_place` **会 panic**,
     // 故按 flavor 分支 —— 非多线程时原样内联(测试语义一字不变)。
     let report = block_in_place_if_multithread(|| {
         Engine::new().backtest(config.clone(), initial_balance, &klines, spec.close_at_end)
     })?;
     eprintln!(
-        "[timing] 引擎回放 = {:.2}s ({} 根 bar, 含重采样/撮合/Lua 决策)",
+        "[timing] 引擎回放 = {:.2}s ({} 根 bar, 含重采样/撮合/策略决策)",
         (t_total.elapsed() - t_engine0).as_secs_f64(),
         klines.len()
     );
@@ -1269,13 +905,11 @@ pub(crate) async fn run_backtest_inner(spec: &BacktestRunSpec) -> CoreResult<Bac
         klines,
         strategy: spec.strategy.clone(),
         export_dir: spec.export_dir.clone(),
-        closes,
-        close_times_ms,
     })
 }
 
-/// 单次回测的完整入口 (Web 可视化用): 跑内核 → 落 run card → 返回**结构化**结果,
-/// 文本报告由调用方按需 [`format_backtest_report`] 生成 (P0-2: Web 作业还要图表/指标数据)。
+/// 单次回测的完整入口: 跑内核 → 落 run card → 返回**结构化**结果,
+/// 文本报告由调用方按需 [`format_backtest_report`] 生成。
 pub(crate) async fn run_backtest_full(spec: BacktestRunSpec) -> CoreResult<BacktestOutcome> {
     let out = run_backtest_inner(&spec).await?;
     // 035: run card 落盘失败只 warn (回测结果本身仍有效, 不因辅助产物回滚一次成功的回测)。
@@ -1286,7 +920,7 @@ pub(crate) async fn run_backtest_full(spec: BacktestRunSpec) -> CoreResult<Backt
     Ok(out)
 }
 
-/// 单次回测的文本入口 (CLI `ricow backtest` / AI 工具 / Web 作业共用): 跑内核 → 落 run card
+/// 单次回测的文本入口 (CLI `ricow backtest` 主路径): 跑内核 → 落 run card
 /// → 出**唯一口径**文本报告。
 pub(crate) async fn run_backtest_core(spec: BacktestRunSpec) -> CoreResult<String> {
     let strategy = spec.strategy.clone();
@@ -1316,12 +950,6 @@ pub(crate) async fn run_backtest_core(spec: BacktestRunSpec) -> CoreResult<Strin
 /// CLI/AI 工具入口包装: 把 [`BacktestArgs`] 组装成 [`BacktestRunSpec`] (数据目录=全局 project_root)
 /// 后跑同一内核; 未给敏感性开关时返回的报告文本与 T025 前逐字一致。
 pub(crate) async fn run_backtest(args: BacktestArgs) -> CoreResult<String> {
-    // 运行门禁(终端 / 对话渠道): 目录审计不通过的 id(未声明的内置副本、清单解析失败的策略…)
-    // 一律拒绝 —— 与 Web 端点同一份判定 [`crate::strategies::catalog::run_block`], 免得
-    // "网页不让跑但命令行能跑"这种两个口径(2026-10-05)。
-    if let Some(why) = crate::strategies::catalog::run_block(&args.strategy) {
-        return Err(CoreError::InvalidArgument(why));
-    }
     let slippage_ladder = parse_ladder(args.sensitivity.as_deref(), DEFAULT_SLIPPAGE_LADDER)?;
     let fee_ladder = parse_ladder(args.sensitivity_fee.as_deref(), DEFAULT_FEE_LADDER)?;
     let spec = BacktestRunSpec::from_cli_args(crate::commands::project_root(), args);
@@ -1348,7 +976,6 @@ fn portfolio_universe(spec: &BacktestRunSpec) -> CoreResult<Option<Vec<String>>>
         &spec.root,
         &spec.strategy,
         spec.pair.as_deref(),
-        spec.script_path.as_deref(),
         spec.params.clone(),
     )?;
     let Some(raw) = config.get_str("universe") else { return Ok(None) };
@@ -1405,7 +1032,6 @@ async fn run_portfolio_backtest_cli(
         &spec.root,
         &spec.strategy,
         spec.pair.as_deref(),
-        spec.script_path.as_deref(),
         spec.params.clone(),
     )?;
     if let Some(m) = &spec.market {
@@ -1430,7 +1056,7 @@ async fn run_portfolio_backtest_cli(
     } else {
         config.params.entry("interval".into()).or_insert(ConfigValue::String(interval.clone()));
     }
-    // pair 兜底 = universe 首项 (引擎通道键, 展示/取数兼容; 组合语义由 Lua 按 universe 驱动)。
+    // pair 兜底 = universe 首项 (引擎通道键, 展示/取数兼容; 组合语义由策略按 universe 驱动)。
     if config.get_str("pair").is_none() {
         config.params.insert("pair".into(), ConfigValue::String(pairs[0].clone()));
     }
@@ -1597,14 +1223,12 @@ async fn run_portfolio_backtest_cli(
     let ticks = ricow_engine::build_interval_ticks(&kmap, step_ms_i);
 
     // run card 快照须在 config move 进引擎前采集 (与单标的路径同口径)。
+    // 070: 脚本通道下线, 策略源码编译进二进制 → 恒记 none/0。
     let card_strategy = RunCardStrategy {
         name: spec.strategy.clone(),
         kind: config.strategy_type.clone(),
-        source_sha256: config
-            .get_str("script")
-            .map(|s| sha256_hex(s.as_bytes()))
-            .unwrap_or_else(|| "none".to_string()),
-        source_bytes: config.get_str("script").map(str::len).unwrap_or(0),
+        source_sha256: "none".to_string(),
+        source_bytes: 0,
     };
     let card_params = params_json(&config);
     let card_window_meta = (config.market.clone(), config.position_mode.clone());
@@ -2244,11 +1868,6 @@ pub(crate) async fn run_backtest_sensitivity(
 /// run card 结构版本 (字段增删时 +1; 与 `specs/backtest.md` 同步)。
 const RUN_CARD_SCHEMA_VERSION: u32 = 1;
 
-/// 策略源码 SHA-256 (小写 hex)。
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// 文件名安全化: 非 `[A-Za-z0-9._-]` 一律替换为 `_`。
 fn sanitize_ident(s: &str) -> String {
     s.chars()
@@ -2256,7 +1875,7 @@ fn sanitize_ident(s: &str) -> String {
         .collect()
 }
 
-/// 策略参数 JSON (剔除 `script` —— Lua 源码由 `source_sha256` 代表, 不重复落盘)。
+/// 策略参数 JSON (防御性剔除 `script` —— 070 脚本通道下线, 旧实例 TOML 可能仍带该键, 不落盘)。
 fn params_json(config: &StrategyConfig) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
     for (k, v) in &config.params {
@@ -2277,12 +1896,13 @@ fn params_json(config: &StrategyConfig) -> serde_json::Map<String, serde_json::V
 pub(crate) struct RunCardStrategy {
     /// 调用方给出的策略名 (内置 id 或已部署策略名)。
     pub(crate) name: String,
-    /// 策略类型 (`lua` / 内置类型名)。
+    /// 策略类型 (070: 注册表内置 id; 历史卡可能为 `lua`)。
     #[serde(rename = "type")]
     pub(crate) kind: String,
-    /// Lua 源码 SHA-256 (小写 hex); 无源码 (不应发生) 时为 `none`。
+    /// 策略源码 SHA-256 (小写 hex)。070 起源码编译进二进制、脚本通道下线 → 恒为 `none`
+    /// (字段保留: 历史 run card 兼容)。
     pub(crate) source_sha256: String,
-    /// Lua 源码字节数。
+    /// 策略源码字节数 (070 起恒为 0, 字段保留同上)。
     pub(crate) source_bytes: usize,
 }
 
@@ -2482,156 +2102,11 @@ mod tests {
         assert!(check_bar_budget(huge, 100_000, "1m").is_err());
     }
 
-    /// P0-2 回归(2026-10-05): 复刻实测口径 —— 744 根 klines(前 24 根预热) + 720 评测 bar。
-    /// 价格必须取**尾部** 720 根与权益逐点对齐, 且丢掉曲线初始现金点。
-    #[test]
-    fn test_align_window_skips_front_warmup_and_drops_initial_equity() {
-        let n_price = 744usize;
-        let total_bars = 720usize;
-        let closes: Vec<f64> = (0..n_price).map(|i| 100.0 + i as f64).collect();
-        let times: Vec<i64> = (0..n_price).map(|i| 1_000_000 + i as i64 * 3_600_000).collect();
-        // equity = [初始现金] + 720 个 per-bar 估值。
-        let mut eq: Vec<Decimal> = vec![Decimal::from(10_000i64)];
-        for i in 0..total_bars {
-            eq.push(Decimal::from(10_000i64 + i as i64));
-        }
-        let (t, p, e) = BacktestOutcome::align_window(total_bars, &closes, &times, &eq);
-        assert_eq!((t.len(), p.len(), e.len()), (total_bars, total_bars, total_bars));
-        // 价格窗口 = 尾部 720 根(首个 = closes[24] 而非 closes[0])。
-        assert_eq!(p[0], closes[24]);
-        assert_eq!(t[0], times[24]);
-        assert_eq!(p[p.len() - 1], closes[743]);
-        assert_eq!(t[t.len() - 1], times[743]);
-        // 权益丢初始点: 首值 = eq[1] = 初始现金; 末值 = 第 720 个 per-bar 估值。
-        assert_eq!(e[0], 10_000.0);
-        assert_eq!(e[e.len() - 1], 10_719.0);
-    }
-
-    /// 无预热段: 窗口 = 全部, 三序列等长且逐点同刻。
-    #[test]
-    fn test_align_window_no_warmup() {
-        let closes: Vec<f64> = (0..5).map(|i| i as f64).collect();
-        let times: Vec<i64> = (0..5).map(|i| i as i64).collect();
-        let mut eq = vec![Decimal::from(0i64)];
-        for i in 0..5 {
-            eq.push(Decimal::from(i as i64));
-        }
-        let (t, p, e) = BacktestOutcome::align_window(5, &closes, &times, &eq);
-        assert_eq!((t.len(), p.len(), e.len()), (5, 5, 5));
-        assert_eq!(p[0], closes[0]);
-        assert_eq!(t[0], times[0]);
-        assert_eq!(e[0], 0.0);
-    }
-
-    /// 退化输入一律回空(前端据此不画图), 不 panic、不越界。
-    #[test]
-    fn test_align_window_degenerate_is_empty() {
-        let (t, p, e) = BacktestOutcome::align_window(0, &[], &[], &[]);
-        assert!(t.is_empty() && p.is_empty() && e.is_empty());
-        // 只有初始点、无 per-bar 估值 → 0 点。
-        let (t2, p2, e2) =
-            BacktestOutcome::align_window(5, &[1.0, 2.0], &[1, 2], &[Decimal::from(1i64)]);
-        assert!(t2.is_empty() && p2.is_empty() && e2.is_empty());
-        // total_bars 大于价格序列 → 被夹到可用长度, 不越界。
-        let (t3, p3, e3) = BacktestOutcome::align_window(
-            999,
-            &[1.0, 2.0, 3.0],
-            &[10, 20, 30],
-            &[Decimal::from(0i64), Decimal::from(1i64), Decimal::from(2i64), Decimal::from(3i64)],
-        );
-        assert_eq!((t3.len(), p3.len(), e3.len()), (3, 3, 3));
-        assert_eq!(t3, vec![10i64, 20, 30]);
-    }
-
-    /// 039 FR-5: 基准线口径 = 023 指标卡 —— 建仓前空白, 建仓点起按 本金 × 价/建仓价 等比放大。
-    #[test]
-    fn test_benchmark_series_starts_at_entry_and_matches_scalar() {
-        let times = vec![100i64, 200, 300, 400];
-        let price = vec![10.0, 20.0, 30.0, 40.0];
-        let entry_time = chrono::DateTime::from_timestamp_millis(300).expect("合法时间戳");
-        let out = BacktestOutcome::benchmark_series(
-            &times,
-            &price,
-            Some(entry_time),
-            Some(Decimal::from(20i64)),
-            Some(Decimal::from(1_000i64)),
-        );
-        assert_eq!(out.len(), times.len());
-        // 建仓前 (t < 300) 是空白, 不是 0 —— 画成 0 会凭空多一段"本金线"。
-        assert_eq!(out[0], None);
-        assert_eq!(out[1], None);
-        assert_eq!(out[2], Some(1_500.0), "1000 × 30/20");
-        assert_eq!(out[3], Some(2_000.0), "1000 × 40/20");
-        // 末点换算成收益率 == 指标卡口径 (100 × (40/20 − 1) = 100%)。
-        let last_pct = (out[3].unwrap() / 1_000.0 - 1.0) * 100.0;
-        assert!((last_pct - 100.0).abs() < 1e-9, "基准收益率 = {last_pct}");
-    }
-
-    /// 039 FR-5: 窗口内从未成交 / 入参缺失 / 建仓价非法 → 整条空白, 不编造基准。
-    #[test]
-    fn test_benchmark_series_all_none_when_unavailable() {
-        let times = vec![1i64, 2];
-        let price = vec![10.0, 11.0];
-        let ts = chrono::DateTime::from_timestamp_millis(1).expect("合法时间戳");
-        // 从未成交: `benchmark_entry_time` 为 None(组合路径亦如此)。
-        assert_eq!(
-            BacktestOutcome::benchmark_series(&times, &price, None, None, None),
-            vec![None, None]
-        );
-        // 缺本金 / 缺价 / 价为 0 / 价非有限 → 一律空白(不产出 inf/NaN 喂图表库)。
-        for (p, e) in [
-            (Some(Decimal::from(10i64)), None),
-            (None, Some(Decimal::from(100i64))),
-            (Some(Decimal::ZERO), Some(Decimal::from(100i64))),
-        ] {
-            let out = BacktestOutcome::benchmark_series(&times, &price, Some(ts), p, e);
-            assert_eq!(out, vec![None, None], "p={p:?} 应整条空白");
-        }
-    }
-
-    /// 039 FR-6: 逐点回撤与标量 `max_drawdown` 同口径 —— 峰值处 0, 序列最小值 = −最大回撤。
-    /// 全分辨率语义: 必须喂原始曲线(抽稀后重算会低估), 这里直接对照 `ricow_strategy::pnl`。
-    #[test]
-    fn test_drawdown_series_matches_scalar_max_drawdown() {
-        let equity = [100.0, 110.0, 90.0, 95.0, 80.0];
-        let dd = BacktestOutcome::drawdown_series(&equity);
-        assert_eq!(dd[0], 0.0, "首个点即峰值 → 0");
-        assert_eq!(dd[1], 0.0, "新高 → 0");
-        assert!((dd[2] + 20.0 / 110.0).abs() < 1e-12, "110 → 90");
-        assert!((dd[4] + 30.0 / 110.0).abs() < 1e-12, "110 → 80");
-        let scalar = ricow_strategy::max_drawdown(
-            &equity.iter().map(|v| Decimal::try_from(*v).unwrap()).collect::<Vec<_>>(),
-        )
-        .to_f64()
-        .unwrap();
-        assert!(
-            (-dd.iter().cloned().fold(f64::INFINITY, f64::min) - scalar).abs() < 1e-12,
-            "序列最深处 {dd:?} 应等于 −{scalar}"
-        );
-        // 单调上涨 / 空序列: 无回撤。
-        assert_eq!(BacktestOutcome::drawdown_series(&[1.0, 2.0, 3.0]), vec![0.0, 0.0, 0.0]);
-        assert!(BacktestOutcome::drawdown_series(&[]).is_empty());
-    }
-
-    /// 039: `None` 抽稀必须透传(基准线建仓前的空白段不能被压成 0), 且保首尾。
-    #[test]
-    fn test_downsample_opt_keeps_ends_and_transparent_none() {
-        let v = vec![Some(0.0), None, Some(2.0), None, Some(4.0), None];
-        // stride=2 → 取 idx 0/2/4, 末点(idx5)非整数倍 → 补一个。
-        assert_eq!(
-            BacktestOutcome::downsample_opt(&v, 2),
-            vec![Some(0.0), Some(2.0), Some(4.0), None]
-        );
-        // stride=1 原样; 偶数长度不被补点。
-        assert_eq!(BacktestOutcome::downsample_opt(&v, 1), v);
-        let even = vec![Some(0.0), None];
-        assert_eq!(BacktestOutcome::downsample_opt(&even, 2), vec![Some(0.0), None]);
-    }
 
     #[test]
     fn test_parse_param_bool_and_number() {
-        // 回归(2026-09-18): true/false 必须解析成 Boolean —— 落到 String 时 Lua 的
-        // ctx:config_bool 会恒读成 false, 导致 `--param xxx=true` 静默失效。
+        // 回归(2026-09-18): true/false 必须解析成 Boolean —— 落到 String 时策略侧
+        // config_bool 会恒读成 false, 导致 `--param xxx=true` 静默失效。
         assert!(matches!(
             parse_param("enter_at_start=true"),
             Some((_, ConfigValue::Boolean(true)))
@@ -2651,13 +2126,14 @@ mod tests {
         // strategies/<name>.toml 命中 → TOML 加载; --param 透传覆盖 TOML 参数。
         let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("RICOW_ROOT", "/tmp/ricow-bt-test");
-        let dir = crate::commands::ensure_strategies_dir().unwrap();
+        let dir = std::env::temp_dir().join("ricow-bt-test").join("strategies");
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("demo.toml"),
             r#"
 [strategy]
 name = "demo"
-type = "linear_position_grid"
+type = "neutral_grid_futures"
 enabled = true
 exchange = "binance"
 
@@ -2674,11 +2150,10 @@ atr_mult = 0.02
             ..Default::default()
         };
         let cfg = resolve_config(&args).unwrap();
-        assert_eq!(cfg.strategy_type, "lua", "内置名 TOML 应 Lua 化");
+        assert_eq!(cfg.strategy_type, "neutral_grid_futures", "内置名保持注册表 id");
         assert_eq!(cfg.get_str("pair"), Some("ETH"));
         assert_eq!(cfg.get_f64("atr_mult"), Some(0.02));
         assert_eq!(cfg.get_f64("min_spacing_pct"), Some(0.01), "--param 应覆盖 TOML");
-        assert!(cfg.get_str("script").unwrap().contains("on_tick"), "应注入内置脚本");
         std::env::remove_var("RICOW_ROOT");
     }
 
@@ -2688,13 +2163,14 @@ atr_mult = 0.02
         // TOML 无 pair → run 阶段用 --pair 兜底 (resolve_config 本身不报错)。
         let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("RICOW_ROOT", "/tmp/ricow-bt-test2");
-        let dir = crate::commands::ensure_strategies_dir().unwrap();
+        let dir = std::env::temp_dir().join("ricow-bt-test2").join("strategies");
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("nopair.toml"),
             r#"
 [strategy]
 name = "nopair"
-type = "linear_position_grid"
+type = "neutral_grid_futures"
 enabled = true
 exchange = "binance"
 "#,
@@ -2712,12 +2188,7 @@ exchange = "binance"
     }
 
     #[test]
-    fn test_run_card_sha256_and_sanitize() {
-        // 空串 SHA-256 已知向量。
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
+    fn test_run_card_sanitize() {
         assert_eq!(sanitize_ident("shannon_spot_grid"), "shannon_spot_grid");
         assert_eq!(sanitize_ident("ETH/USDT:x"), "ETH_USDT_x", "非法字符应替换为 _");
     }
@@ -2790,7 +2261,7 @@ exchange = "binance"
             backtest: None,
         };
         let j = params_json(&cfg);
-        assert!(!j.contains_key("script"), "script 不应落盘 (由 source_sha256 代表)");
+        assert!(!j.contains_key("script"), "script 不应落盘 (070 后策略源码不进参数池)");
         assert_eq!(j.get("pair").and_then(|v| v.as_str()), Some("ETHUSDT"));
         assert_eq!(j.get("order_size").and_then(|v| v.as_f64()), Some(0.02));
     }

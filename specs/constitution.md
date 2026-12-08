@@ -1,24 +1,24 @@
 # ricow 项目宪法
 
-**版本**: 1.2.0 | **批准日期**: 2026-09-01 | **最后修订**: 2026-09-29
+**版本**: 1.3.0 | **批准日期**: 2026-09-01 | **最后修订**: 2026-12-07
 
 > 修订记录:
 > - 1.0.1 (2026-09-12) — 原则三测试纪律去 HL(移除 Hyperliquid 适配, 见 `specs/changes/009-remove-hyperliquid/`)。
 > - 1.1.0 (2026-09-15) — **项目更名 locus -> ricow**(仓库/二进制/crate/环境变量/配置与数据文件名统一; git 历史不继承, 见 `specs/roadmap.md` 更名注记);
 >   原则四补充"根级对外文档"的语言分工; 文档体系承认仓根开源文件与 `.github/` 的职责; 新增「分支与发布」章。
 > - 1.2.0 (2026-09-29) — **安全要求章确认渠道由 2 个增至 3 个**: 新增 Web 渠道确认规则(页面显式交互承载普通写操作确认; live 仍逐字长短语), 依据 `specs/changes/032-web-ui-console/spec.md` FR-027~029。
+> - 1.3.0 (2026-12-07) — **070 重大转向**: 策略层由 Lua 脚本改为 Rust 原生实现(原则二重写); AI 助手 / 策略编写部署链 / 内置 Web UI 删除, Web 渠道确认随之下线; 接口契约唯一权威改为 `specs/strategy-api.md`。
 
 ## 核心原则
 
 ### 一、完全本地化
 私钥不出本机; 行情/策略/密钥/数据全在用户机器上; 无云端依赖、无遥测、无自动更新。
-网络仅访问交易所 API 与用户自配的 LLM API。
+网络仅访问交易所 API(用户自配 LLM API 随 070 删除 AI 助手而下线)。
 
-### 二、策略层统一 Lua + exec 组件
-策略 = 信号逻辑 + 调 `exec.*` 执行(Rust 实现, 引擎内置, 脚本内可覆盖)。
-内置示例(`strategies/spot/`)编译期嵌入二进制; 用户策略复制即自定义(031 起现货/合约分 `spot/`/`futures/` 目录, 内置与用户统一管理)。
-DCA/TWAP/限价回调/阶梯是**执行算法**, 不是独立策略。
-**架构铁律(最高约束)**: 项目只提供策略的运行环境与数据 API, **所有交易逻辑都在策略(Lua)中**; 新增/修改策略**不改项目代码**; 引擎(`ricow_engine`)/ CLI / 绑定层**零策略参数名**(策略参数只能由 Lua 策略自己读), 数据由策略 `need_klines` 声明、引擎按声明供给(声明式、无前视), 由 `crates/ricow_strategy/tests/architecture_guard.rs` 机械锁死; 以后任何修改不得破坏此分层。详见 `specs/architecture.md` §四。
+### 二、策略层 = Rust 原生代码(070 修订)
+策略 = `Strategy` trait 的 Rust 实现, 内置于 `ricow_strategies` crate、经工厂注册表登记, 引擎按 `StrategyResolver` 装载(原 Lua 脚本体系与 exec 组件已于 070 整体删除)。
+内置策略编译期进二进制(当前 1 个: 合约中性香农网格 `shannon_neutral_grid_futures`); 用户只做配置与运行, 新增策略 = `ricow_strategies` 新模块 + 注册表加一行, 引擎/CLI 零改动。
+**架构铁律(最高约束)**: 项目只提供策略的运行环境与数据 API, **所有交易逻辑都在策略(Rust 代码)中**; 引擎(`ricow_engine`)/ CLI / 绑定层**零策略参数名**(策略参数只能由策略自己经 `ctx.config()` 读), 数据由策略 `need_klines` 声明、引擎按声明供给(声明式、无前视), 由 `crates/ricow_strategy/tests/architecture_guard.rs` 机械锁死; 以后任何修改不得破坏此分层。详见 `specs/strategy-api.md` 与 `specs/architecture.md` §四。
 
 ### 三、测试纪律(不可协商)
 交易流程(下单/撤单/成交/持仓/风控)必须用 testnet 真实调用:
@@ -46,9 +46,9 @@ spec-kit 命令模板保持官方英文逻辑, 产物由本宪法与 zh preset �
 
 ## 文档体系(唯一权威)
 
-- `specs/` 是**唯一文档树**: constitution(本文件)/ product / architecture / backtest(回测规范)/ lua-api / roadmap 为系统级 spec(living spec, 小更新直接演进, 大变更走变更流程); `specs/testnet.md` 为测试网环境与凭据记录(仅测试网, 已授权入库); `specs/research/` 为调研档案(证据与结论留档, 已定稿不回改); `specs/changes/<feature>/` 为变更档案。
+- `specs/` 是**唯一文档树**: constitution(本文件)/ product / architecture / backtest(回测规范)/ strategy-api(策略与界面接口契约, 070)/ roadmap 为系统级 spec(`lua-api.md` 仅作历史参考保留)(living spec, 小更新直接演进, 大变更走变更流程); `specs/testnet.md` 为测试网环境与凭据记录(仅测试网, 已授权入库); `specs/research/` 为调研档案(证据与结论留档, 已定稿不回改); `specs/changes/<feature>/` 为变更档案。
 - 变更档案须齐 spec.md / plan.md / tasks.md, 收敛后加 converge.md; 计划产物不留在 `specs/` 之外的临时目录(2026-09-11 澄清, 因 005/006/007 计划曾只落在 `.hermes/plans/`)。
-- 系统级 spec 的"现状描述"必须与代码一致: 每次变更收尾(converge)时同步复核 architecture / lua-api / backtest 中受影响章节与测试基线数字。
+- 系统级 spec 的"现状描述"必须与代码一致: 每次变更收尾(converge)时同步复核 architecture / strategy-api / backtest 中受影响章节与测试基线数字。
 - `AGENTS.md` 仅为 Hermes 入口指针, 内容单一来源 = 本文件。
 - **仓根开源文件(2026-09-15 增补)**: `README.md` / `README_zh.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODE_OF_CONDUCT.md` / `LICENSE` / `.github/`(CI、issue/PR 模板、CODEOWNERS、dependabot)属协作与合规必需文件, 不归 `specs/` 管;
   发布流程与平台矩阵的**唯一权威**是 `specs/release.md`。
@@ -63,8 +63,8 @@ spec-kit 命令模板保持官方英文逻辑, 产物由本宪法与 zh preset �
 
 ## 安全要求
 
-- 写操作强制确认: 提交 → 编译门禁 → 沙箱回测 → preview → `ricow approve`(一次性 token 重放) → 部署。
-- 平台不做投资判断: 风控由策略自管(`ctx:net_pnl()` / `ctx:equity()`); 平台仅保留固定下单频率护栏(100 单/秒)与固定单笔名义护栏(≤ 报价资产权益 × 10)。
+- 写操作强制确认(070 口径): 策略不再由用户/AI 编写部署(原"提交 → 编译门禁 → 沙箱回测 → preview → approve → 部署"链随 Lua/AI 体系删除); 策略由开发者用 Rust 编写并测试, 用户只做配置与运行; 实盘等改运行态的写操作仍须用户本人当场逐字确认(见下)。
+- 平台不做投资判断: 风控由策略自管(`ctx.net_pnl()` / `ctx.equity()`); 平台仅保留固定下单频率护栏(100 单/秒)与固定单笔名义护栏(≤ 报价资产权益 × 10)。
   - 修订记录(2026-10-18, 057-P0-D): 新增单笔名义上限 `order_guard::NOTIONAL_LIMIT_MULTIPLE = 10` —— 固定常量、**不进配置面**, 目的是拦「数量级笔误」(把 1000 当 0.1、漏小数点), **不是**拦"策略就是要重仓"(那是仓位政策 = 投资判断)。判定**先频率后名义**; 权益取不到即放行(宁可漏拦不误拒); 只取报价资产余额不加持仓市值。
     **刻意不为回测装名义上限**: 回测无实时权益基准, 取不到即放行 ⇒ 三条路径里只有 Dry Run 与实盘生效。这不是漏做, 见 `specs/changes/057-p0d-notional-guard/`。
   - 修订记录(2026-09-16, 019-ai-assistant R5): 原硬规则"RiskEngine 硬检查(最大持仓 / 单日最大亏损 / 最小订单 / 最大滑点)"**删除** —— 平台只做执行 + 数据 + 门禁 + 状态, 赚赔政策属于策略; 依据见 `specs/changes/019-ai-assistant/spec.md` §七 R5。
@@ -73,7 +73,7 @@ spec-kit 命令模板保持官方英文逻辑, 产物由本宪法与 zh preset �
 - 所有写操作(会改磁盘或改运行态: 落盘 / 覆盖 / 改参数 / 删除 / 试跑与测试网启停 / 实盘全部动作)均须**用户本人当场确认**; 只读动作(回测 / 查询 / 预览)不需确认。
   - 修订记录(2026-09-18, 023-ai-chat-ux): 确认**分渠道** —— **对话**渠道(`ricow` REPL / `ricow ai`)用**当前语言的单个口语词**(`确认`/`确定`/`同意` · `confirm`/`confirmed`, 只认当前语言, 刻意不含 `y`/`yes`/`ok`/空); **终端**渠道(`ricow approve` / `ricow start --live` / `ricow stop --live`)保持**逐字长短语一行不改**。确认面变宽(7 → 13 类写操作, 唯一入口 `request_write_confirmation`)而对话门槛变低, 依据: 真正的风险源是模型擅自动作(LLM 无写实工具面的结构性边界不变), 而非用户误回一个字。见 `specs/changes/023-ai-chat-ux/spec.md` FR-019 / FR-022。
   - 修订记录(2026-09-29, 032-web-ui-console): 确认渠道增至 **3 个**, 新增 **Web 渠道** —— Web 工作台(`ricow web`)上的普通写操作(保存策略/启停 Dry Run 与 demo/保存密钥/切换市场视野等页面配置写入)的确认 = **页面显式交互**(确认对话框/表单提交/按钮点击), 不再强制绕道对话流; 用户亲手新建或编辑的策略保存保留**编译门禁**, 免去沙箱回测 + preview + `ricow approve` 前置链(用户本人即作者与确认者), AI 改写产物仍须用户显式保存; **live 全部动作不降级**: 仍走逐字长短语 —— 页面启动模态逐字输 `确认实盘 <策略名>` 方可下发; 首次 live 另须完成**风险披露确认**(逐字输 `确认风险`, 服务端落盘 `risk_ack.json`), 两道逐字短语缺一不可, daemon 侧门禁复用不变; 终端与对话渠道规则一行不改。见 `specs/changes/032-web-ui-console/spec.md` FR-027~029。
-- Lua 沙箱: 无 os/io/require/loadstring/pcall; 指令预算 1M/tick; 内存 64MB。
+- ~~Lua 沙箱: 无 os/io/require/loadstring/pcall; 指令预算 1M/tick; 内存 64MB~~ —— 070 随 Lua 体系整体删除(策略为 Rust 原生代码, 无脚本沙箱)。
 
 ## 分支与发布(2026-09-15)
 

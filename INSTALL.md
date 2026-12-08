@@ -17,14 +17,12 @@ ricow-x86_64-unknown-linux-gnu/
 ├── ricow            # 主程序 (Windows: ricow.exe)
 ├── LICENSE
 ├── README.md        # 完整文档
-├── INSTALL.md       # 本文件
-└── 启动-ricow-*.sh / .cmd / .command   # 双击入口
+└── INSTALL.md       # 本文件
 ```
 
 ## 2. 把 ricow 放进 PATH (任选其一)
 
-- **最省事**: 直接用解包目录里的启动脚本(`启动-ricow-AI助手.*` / `启动-ricow-Web.*`), 它们会自动找到同目录的二进制;
-- **全局使用**: 把 `ricow`(Windows: `ricow.exe`)复制或移动到已在 `PATH` 里的目录
+- 把 `ricow`(Windows: `ricow.exe`)复制或移动到已在 `PATH` 里的目录
   (Linux/macOS 常用 `~/.local/bin` 或 `/usr/local/bin`; Windows 常用 `%LocalAppData%\Programs`);
 - 或把解包目录本身加进 `PATH`。
 
@@ -32,19 +30,15 @@ ricow-x86_64-unknown-linux-gnu/
 
 ## 3. 第一次运行
 
+**零配置的第一步是回测**(不花钱、不需要交易所账号; 内置策略由 Rust 编写、编译进二进制,
+直接按 id 使用):
+
 ```bash
-./启动-ricow-AI助手.sh        # Linux/macOS
-:: Windows 双击 启动-ricow-AI助手.cmd
+ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --days 30
 ```
 
-- 首次启动会在**对话里**引导你选 AI 供应商并填 API Key(输入不回显), 写进数据目录的 `ricow.toml` 后直接进入会话;
-- **零配置的第一步是回测**(不花钱、不需要交易所账号):
-
-  ```bash
-  ricow backtest --strategy <模板id> --pair <交易对> --days 30
-  ```
-
-  模板清单与交易对视野分别见 Web 策略面板 / `ricow pairs`。
+内置策略 id 清单见报错提示或 `ricow backtest --help`; 交易对视野见 `ricow pairs`。
+交易所凭据(demo/实盘)写进数据目录的 `ricow.toml` `[exchange]` 段, 首次运行会自动生成模板。
 
 ## 4. 下一步
 

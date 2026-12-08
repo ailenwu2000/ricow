@@ -14,8 +14,8 @@ use crate::commands::backtest::{parse_param, BacktestArgs, BacktestRunSpec};
 
 /// 单组合组合数护栏: 每组 = 一次全窗口回测, 超 100 组拒绝 (提示收窄网格)。
 ///
-/// C8: Web 的多维寻优端点**复用这一个常量**(`web::backtest_jobs`), 不另设一份 ——
-/// 否则"CLI 拒 101 组、网页放行 101 组"这种口径分叉迟早发生。
+/// C8: 护栏常量单点定义, 全部寻优路径只准复用这一个, 不另设一份 ——
+/// 否则"这里拒 101 组、那里放行 101 组"这种口径分叉迟早发生。
 pub(crate) const MAX_COMBOS: usize = 100;
 
 #[derive(Args)]
@@ -202,8 +202,7 @@ pub(crate) async fn run_optimize<W: Write + Send>(
     }
 
     // 基线策略必须已部署 (有 TOML)。
-    let toml_path =
-        crate::commands::ensure_strategies_dir()?.join(format!("{}.toml", args.strategy));
+    let toml_path = crate::commands::strategies_dir().join(format!("{}.toml", args.strategy));
     if !toml_path.exists() {
         return Err(CoreError::InvalidArgument(format!(
             "strategies/{}.toml 不存在 —— optimize 仅支持已部署策略 (参数要写回 TOML)",
@@ -260,7 +259,6 @@ pub(crate) async fn run_optimize<W: Write + Send>(
             end: args.end.clone(),
             interval: args.interval.clone(),
             klines_market: None,
-            script: None,
             params: combo.iter().map(|(k, v)| format!("{k}={}", config_value_str(v))).collect(),
             fee: None,
             fee_maker: None,

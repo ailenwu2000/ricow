@@ -16,7 +16,7 @@ pub struct RunArgs {
     /// 首次实盘使用需读风险披露后确认一次 (018; product.md §十)
     #[arg(long = "accept-risk")]
     pub accept_risk: bool,
-    /// 策略名 (已部署 TOML) 或内置策略 id 直跑 (全部策略见 `ricow ai` 的 list_templates)
+    /// 策略名 (已部署实例 TOML) 或内置策略 id 直跑 (全部策略见 strategies::catalog / `ricow backtest --help`)
     pub strategy: String,
     /// 交易对 (直跑模式必填; TOML 加载模式忽略)
     #[arg(long)]
@@ -24,9 +24,6 @@ pub struct RunArgs {
     /// 预设名 (当前未实现差异化, 使用默认参数)
     #[arg(long)]
     pub preset: Option<String>,
-    /// lua 脚本路径 (strategy=lua 时必填)
-    #[arg(long)]
-    pub script: Option<String>,
     /// 显式要求实盘: 须同时有 TOML `live_enabled = true` (双条件缺一即按 Dry Run 运行)
     #[arg(long)]
     pub live: bool,
@@ -50,7 +47,7 @@ fn daemon_confirmation_accepted(flag: bool, daemon_marked: bool) -> bool {
 }
 
 pub async fn run(args: RunArgs) -> CoreResult<()> {
-    // #015: 读密钥的路径(demo/实盘)与 AI 路径同一份权限提示 —— 只提示不自动改。
+    // #015: 读密钥的路径(demo/实盘)用同一份配置文件权限提示 —— 只提示不自动改。
     if args.demo || args.live {
         if let Some(w) =
             crate::commands::config_file::permission_warning(&crate::commands::project_root())
@@ -73,18 +70,18 @@ pub async fn run(args: RunArgs) -> CoreResult<()> {
         )?;
     }
 
-    // 判定: name 命中已部署 TOML → TOML 加载; 未命中 → 策略类型直跑 (向后兼容)。
-    let strategies_dir = crate::commands::ensure_strategies_dir()?;
+    // 判定: name 命中已部署实例 TOML → TOML 加载; 未命中 → 内置策略 id 直跑 (070 注册表)。
+    let strategies_dir = crate::commands::strategies_dir();
     let config = if strategies_dir.join(format!("{}.toml", args.strategy)).exists() {
         crate::commands::load_strategy_toml(&strategies_dir, &args.strategy)?
-    } else if args.strategy == "lua" || crate::commands::templates::find(&args.strategy).is_some() {
+    } else if ricow_strategies::find(&args.strategy).is_some() {
         inline_config(&args).await?
     } else {
         // #013: 先校验策略存在性再谈其它先决条件 —— 不存在的名字不能冒出
         // "需要 --pair" / "daemon 未运行"这种答非所问的错, 要给出期望路径与下一步。
         return Err(CoreError::InvalidArgument(format!(
-            "策略 {} 不存在: 期望 {} (无此文件), 也不是内置模板 id。\
-             下一步: 用 `ricow list` 查看已部署策略; 用 `ricow create`(或让 AI 写)新建; 内置模板清单见 Web 策略面板。",
+            "策略 {} 不存在: 期望 {} (无此文件), 也不是内置策略 id。\
+             下一步: 用 `ricow list` 查看已部署实例; 内置策略见 `ricow backtest --help` 或 strategies::catalog。",
             args.strategy,
             strategies_dir.join(format!("{}.toml", args.strategy)).display()
         )));
@@ -92,8 +89,7 @@ pub async fn run(args: RunArgs) -> CoreResult<()> {
 
     let pair = config.get_str("pair").unwrap_or("ETHUSDT").to_string();
 
-    // demo 凭据先校验(快速失败): 视野快照要走网络, 凭据缺失不该先打网络 ——
-    // ai_live_smoke::run_demo_without_credentials_fails_fast 固化的契约。
+    // demo 凭据先校验(快速失败): 视野快照要走网络, 凭据缺失不该先打网络。
     if args.demo {
         if args.live {
             return Err(CoreError::InvalidArgument(
@@ -187,7 +183,7 @@ pub async fn run(args: RunArgs) -> CoreResult<()> {
     // 实盘门禁 (FR-013 / D2): 配置声明 **且** 命令行 --live, 缺一即按 Dry Run 运行并说明原因
     match live_gate(config.live_enabled, args.live) {
         LiveGate::Live => {
-            // 实盘三判据走共享内核 (019 R4): 与 `ricow start --live`、对话内执行路径同一份实现,
+            // 实盘三判据走共享内核 (019 R4): 与 `ricow start --live` 同一份实现,
             // 判据顺序/取参默认值/拒绝话术不可能各走各的。
             // 018 首次使用风险确认 (product.md §十): 真实资金前先过一次(确认一次即长期有效)
             if let Some(notice) = crate::commands::ctrl::risk_gate_shared(args.accept_risk)? {
@@ -470,27 +466,18 @@ fn print_run_outcome(o: &RunOutcome) {
     }
 }
 
-/// 旧逻辑: 按策略类型构造内联配置 (直跑调试通道)。
+/// 按内置策略 id 构造内联配置 (直跑调试通道, 070 注册表)。
 async fn inline_config(args: &RunArgs) -> CoreResult<StrategyConfig> {
     let pair = args.pair.clone().ok_or_else(|| {
-        CoreError::InvalidArgument("直跑模式需要 --pair <pair> (或使用已部署策略名)".into())
+        CoreError::InvalidArgument("直跑模式需要 --pair <pair> (或使用已部署实例名)".into())
     })?;
 
-    // 只传 pair(运行环境信息)与 --script(lua 策略脚本)。策略参数全部由 Lua 策略自己的
-    // fallback 默认值决定 —— 不在这里写任何策略参数名/默认值(目标 3: 新增/修改策略不改项目代码)。
+    // 只传 pair(运行环境信息)。策略参数由 manifest 默认 + resolve_builtin 回填决定 ——
+    // 不在这里写任何策略参数名/默认值(目标 3: 新增/修改策略不改项目代码)。
     let mut params: HashMap<String, ConfigValue> = HashMap::new();
     params.insert("pair".into(), ConfigValue::String(pair.clone()));
-    if args.strategy.as_str() == "lua" {
-        let script = args
-            .script
-            .as_ref()
-            .ok_or_else(|| CoreError::InvalidArgument("lua 策略需要 --script <path>".into()))?;
-        let code = std::fs::read_to_string(script)
-            .map_err(|e| CoreError::InvalidArgument(format!("读取脚本失败: {e}")))?;
-        params.insert("script".into(), ConfigValue::String(code));
-    }
 
-    crate::commands::resolve_builtin_script(StrategyConfig {
+    crate::commands::resolve_builtin(StrategyConfig {
         name: format!("{}-{}", args.strategy, pair),
         strategy_type: args.strategy.clone(),
         enabled: true,
@@ -532,7 +519,7 @@ mod tests {
             r#"
 [strategy]
 name = "demo"
-type = "linear_position_grid"
+type = "neutral_grid_futures"
 enabled = {enabled}
 exchange = "binance"
 
@@ -564,10 +551,10 @@ order_size = 1.0
         fs::write(dir.join("demo.toml"), valid_toml(true)).unwrap();
         let cfg = crate::commands::load_strategy_toml(&dir, "demo").expect("should load");
         assert_eq!(cfg.name, "demo");
-        assert_eq!(cfg.strategy_type, "lua", "内置名 TOML 应 Lua 化");
+        assert_eq!(cfg.strategy_type, "neutral_grid_futures", "内置名保持注册表 id");
         assert!(cfg.enabled);
         assert_eq!(cfg.get_str("pair"), Some("ETH"));
-        assert!(cfg.get_str("script").unwrap().contains("on_tick"), "应注入内置脚本");
+        assert!(cfg.get_str("script").is_none(), "070: 不再注入脚本");
         let _ = fs::remove_dir_all(&dir);
     }
 

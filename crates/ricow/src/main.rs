@@ -1,23 +1,16 @@
 //! `ricow` CLI 入口 — clap 命令分发。
 
-mod ai;
 mod commands;
-mod i18n;
 mod strategies;
 mod supervisor;
-mod web;
 
 use clap::{Parser, Subcommand};
 
-use commands::{
-    agentkit, align, approve, backtest, chat, create, ctrl, daemon, db, deploy, exposure,
-    instances, logs, market, new, pairs, run,
-};
+use commands::{align, backtest, ctrl, daemon, db, exposure, instances, logs, market, pairs, run};
 
 #[derive(Parser)]
 #[command(name = "ricow", version, about = "ricow 本地量化终端 (回测 / Dry Run / 实盘)")]
 pub(crate) struct Cli {
-    /// 省略子命令 = 进入对话模式 (向导 + AI 助手)
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -66,20 +59,6 @@ enum Command {
     Db(db::DbArgs),
     /// 日志 (读 logs/<name>.log, --follow 尾随)
     Logs(logs::LogsArgs),
-    /// 批准待确认操作 (两步确认)
-    Approve(approve::ApproveArgs),
-    /// 提交 Lua 策略: 编译门禁 → 真实 K 线沙箱回测 → 生成待确认 preview (不落盘)
-    Create(create::CreateArgs),
-    /// 从内置模板生成策略骨架 (零网络): <name>.lua + 同名 .toml (回测默认固化进 [backtest] 段)
-    New(new::NewArgs),
-    /// 落盘已批准的建策略 preview (需 `ricow approve` 得到的一次性 token)
-    Deploy(deploy::DeployArgs),
-    /// AI 助手对话 (019): 自然语言提问; 省略 prompt 进入交互模式
-    Ai(commands::ai::AiArgs),
-    /// 生成外部 agent 操作手册 (019): AGENTS.md / SKILL.md / CLAUDE.md / lua-api.md; 内容与内置 AI 同源
-    AgentKit(agentkit::AgentKitArgs),
-    /// Web UI 模式 (025): 启动内置网页, 浏览器里完成全部对话与操作
-    Web(commands::web::WebArgs),
 }
 
 #[tokio::main]
@@ -87,16 +66,18 @@ async fn main() {
     // rustls 的 crypto provider 必须**显式**选择: 依赖图里 aws-lc-rs(经 tokio-rustls 默认特性)与
     // ring(reqwest 的 rustls-tls)并存时, rustls 无法自动判定, WebSocket 建 TLS 会 panic
     // ("Could not automatically determine the process-level CryptoProvider")。
-    // 实测(2026-09-14, 真实 demo 冒烟): 019 引入 rig/reqwest 0.13 后暴露; REST 侧因显式指定 provider 而不受影响。
+    // 实测(2026-09-14, 真实 demo 冒烟): reqwest 0.13 引入后暴露; REST 侧因显式指定 provider 而不受影响。
     if rustls::crypto::ring::default_provider().install_default().is_err() {
         // 已被其它组件装过 → 保持既有选择(clap 的 --help 不该因此受影响, 静默即可)
     }
 
-    // 日志一律写 stderr: stdout 留给命令输出与 AI 对话(`ricow mcp` 的 stdout 是 JSON-RPC 协议通道)。
-    // 默认静默 rig 的 INFO 噪声(它会逐轮打印对话/工具调用细节), 需要时用 RUST_LOG 打开。
+    // 070: 装配 Rust 策略工厂注册表 (loader 对非内置 type 经此路由到策略工厂)。
+    ricow_strategy::set_resolver(&ricow_strategies::Registry);
+
+    // 日志一律写 stderr: stdout 留给命令输出。
     // 043: RICOW_LOG_FORMAT=json 时输出 JSON 行(结构化采集用); 其余值/缺省 = 纯文本不变。
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info,rig=warn,rig_agent=warn,rig_core=warn".into());
+        .unwrap_or_else(|_| "info".into());
     let json_logs = std::env::var("RICOW_LOG_FORMAT")
         .map(|v| v.trim().eq_ignore_ascii_case("json"))
         .unwrap_or(false);
@@ -112,8 +93,13 @@ async fn main() {
 
     let cli = Cli::parse();
     let result = match cli.command {
-        // 裸入口: `ricow` 一条命令即启动 (缺密钥时先走向导, 随后进入对话)
-        None => chat::run().await,
+        // 070: 裸入口不再进 AI 对话, 改为打印帮助 (子命令均为本地操作)。
+        None => {
+            use clap::CommandFactory;
+            let _ = Cli::command().print_help();
+            println!();
+            Ok(())
+        }
         Some(Command::Start(args)) => ctrl::start(args).await,
         Some(Command::Stop(args)) => ctrl::stop(args).await,
         Some(Command::Kill(args)) => ctrl::kill(args).await,
@@ -133,13 +119,6 @@ async fn main() {
         Some(Command::Pairs(args)) => pairs::pairs(args).await,
         Some(Command::Db(args)) => db::run(args).await,
         Some(Command::Logs(args)) => logs::run(args),
-        Some(Command::Approve(args)) => approve::run(args).await,
-        Some(Command::Create(args)) => create::run(args).await,
-        Some(Command::New(args)) => commands::new::run(args),
-        Some(Command::Deploy(args)) => deploy::run(args).await,
-        Some(Command::Ai(args)) => commands::ai::run(args).await,
-        Some(Command::AgentKit(args)) => commands::agentkit::run(args),
-        Some(Command::Web(args)) => commands::web::run(args).await,
     };
 
     if let Err(e) = result {

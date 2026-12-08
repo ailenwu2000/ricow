@@ -256,7 +256,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // 策略状态持久化 (030): Lua 策略经 `ctx:state_set/state_get` 读写的键值对 ——
+        // 策略状态持久化 (030): 策略经 state_set/state_get 读写的键值对 ——
         // 支撑"关机/中止不清仓、重启后继续跑"。引擎只负责存取, 不解释语义。
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS strategy_state (

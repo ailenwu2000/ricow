@@ -1,0 +1,24 @@
+[package]
+name = "ricow_strategies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "ricow Rust 内置策略库: 策略清单类型 + 工厂注册表 + Rust 策略实现"
+
+[dependencies]
+ricow_core.workspace = true
+ricow_strategy.workspace = true
+serde.workspace = true
+rust_decimal.workspace = true
+toml = "0.8"
+
+[dev-dependencies]
+# DoD 扩展性测试: 经引擎装载链路与回测内核验证"新策略零改动"
+ricow_engine.workspace = true
+chrono.workspace = true
+rust_decimal_macros = "1"
+
+[lints]
+workspace = true

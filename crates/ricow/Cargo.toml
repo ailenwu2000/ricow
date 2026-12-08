@@ -25,6 +25,7 @@ ricow_core.workspace = true
 ricow_engine.workspace = true
 ricow_binance.workspace = true
 ricow_strategy.workspace = true
+ricow_strategies.workspace = true
 clap = { version = "4", features = ["derive"] }
 tokio.workspace = true
 serde.workspace = true
@@ -36,15 +37,8 @@ uuid.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 toml = "0.8"
 futures.workspace = true
-rig.workspace = true
 rustls.workspace = true
-# 025: Web UI 服务端骨架
-axum.workspace = true
-# 019: 向导/`/keys` 静默录入密钥 (Win=winapi Console, Unix=termios); 纯 Rust 无异步依赖
-rpassword = "7"
-# 035: 回测 run card 的策略源码指纹 (SHA-256)
-sha2 = "0.10"
-# 低危#1: 密钥材料离开作用域时擦除内存 (见 `commands/config_file.rs` 的 Secret 包装)
+# 密钥材料离开作用域时擦除内存 (见 `commands/config_file.rs` 的 load)
 zeroize.workspace = true
 
 [dev-dependencies]

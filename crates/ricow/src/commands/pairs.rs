@@ -198,12 +198,6 @@ pub async fn current_view(root: &Path, force_all: bool) -> CoreResult<PairsView>
     ))
 }
 
-/// 视野 + 市场/子串检索(AI 工具与 CLI 共用入口)。
-pub async fn lookup(root: &Path, market: Option<&str>, q: Option<&str>) -> CoreResult<PairsView> {
-    let view = current_view(root, false).await?;
-    Ok(filter_view(&view, market, q))
-}
-
 /// 交易对范围校验 (#010): `pair` 是否落在当前视野内(默认仅股票类, `[market] show_all_pairs` 放开)。
 ///
 /// 判定走与 `ricow pairs` 同一份视野组装([`build_view`]), 不另造第二套白名单。

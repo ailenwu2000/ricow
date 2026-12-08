@@ -4,7 +4,7 @@
 
 **English** | [中文文档](README_zh.md)
 
-A fully local, multi-platform quantitative strategy engine (backtest / Dry Run / live trading). Pure local CLI — no cloud, no telemetry, no auto-update.
+A fully local, multi-platform quantitative strategy engine (backtest / Dry Run / live trading). Pure local CLI — no cloud, no telemetry, no auto-update. Strategies are native Rust, compiled into the binary; a UI can be built on top of the same library API (see [specs/strategy-api.md](specs/strategy-api.md)).
 
 **From idea, to rule, to live.**
 
@@ -30,7 +30,7 @@ irm https://github.com/ailenwu2000/ricow/releases/latest/download/ricow-installe
 
 **Windows — msi**
 
-Download `ricow-x86_64-pc-windows-msvc.msi` from the release page and double-click it. It installs `ricow.exe` under `%ProgramFiles%\ricow\bin` and appends that directory to `PATH` — open a **new** terminal so the change is picked up. The msi carries the binary only; the double-click entry below comes with the `.zip`.
+Download `ricow-x86_64-pc-windows-msvc.msi` from the release page and double-click it. It installs `ricow.exe` under `%ProgramFiles%\ricow\bin` and appends that directory to `PATH` — open a **new** terminal so the change is picked up. The msi carries the binary only.
 
 **macOS — Homebrew**
 
@@ -43,7 +43,7 @@ There is **no tap** yet, so `brew install ricow` does not work: the formula itse
 
 **Any platform — manual archive**
 
-Download the archive matching your platform, extract it, and run `./ricow` (Windows: `ricow.exe`). Note: the binary sits **inside a nested directory** named after the archive (the standard `cargo-dist` layout) — that is expected. See [INSTALL.md](INSTALL.md) for a from-zero, prebuilt-user-oriented guide (where to put the binary and how to start). Every archive also carries a launcher for the built-in assistant: `启动-ricow-AI助手.cmd` on Windows (double-click it; it switches the console to UTF-8, which is what keeps the Chinese output readable), `启动-ricow-AI助手.sh` on Linux/macOS (`./启动-ricow-AI助手.sh`), and `启动-ricow-AI助手.command` on macOS, which is the same thing in a double-clickable wrapper. The launchers go through ricow's bare entry point, so the first run asks you *in the conversation* for the provider and the API key (typed silently, never echoed) and writes them into `ricow.toml` — no environment variable to set beforehand. For the web version, double-click `启动-ricow-Web.cmd` / `启动-ricow-Web.command` (`./启动-ricow-Web.sh` on Linux/macOS) instead: it starts the local web page and opens your browser — see §5.
+Download the archive matching your platform, extract it, and run `./ricow` (Windows: `ricow.exe`). Note: the binary sits **inside a nested directory** named after the archive (the standard `cargo-dist` layout) — that is expected. See [INSTALL.md](INSTALL.md) for a from-zero, prebuilt-user-oriented guide (where to put the binary and how to start).
 
 **Updates.** Nothing we ship contains an auto-updater: the app never rewrites itself from the network, so upgrading is your explicit action — download the newer archive/msi or re-run the installer. `winget` and `scoop` packages are **not** provided; use the PowerShell installer, the msi, or the `.zip`.
 
@@ -57,23 +57,24 @@ cargo build --release        # artifact: target/release/ricow
 
 Data directory (`$RICOW_ROOT`) resolution order: env var `RICOW_ROOT` → current directory (if it contains `ricow.db` / `strategies/`) → platform default data directory.
 
-From a checkout you start the assistant exactly the way the archives do: double-click `packaging\启动-ricow-AI助手.cmd` on Windows, or run `packaging/启动-ricow-AI助手.sh` on Linux/macOS. It looks for a binary next to itself first, then in `target/` (whichever of `release`/`debug` was built last), then on `PATH`; when it falls back to `target/` it also `cd`s to the repository root, so the assistant uses this checkout's `strategies/` instead of a second, empty data directory. `cargo ai` is a repository-local alias for `cargo run -p ricow -- ai` (`.cargo/config.toml`) — `ai` is a ricow subcommand, not a cargo one, so that spelling only exists inside this checkout. The web version works the same way: double-click `packaging\启动-ricow-Web.cmd` / run `packaging/启动-ricow-Web.sh`, or simply `cargo run -p ricow -- web`.
-
 ### 2. Configuration: exactly one file
 
-All config and credentials live in `$RICOW_ROOT/ricow.toml` (already in `.gitignore`; on Unix it is written `0600` — Windows has no POSIX mode, so there the write narrows the file to the current user via ACL). If the file is missing, the first command that needs it generates a commented template and tells you the path. Fill it in with your editor — or from inside `ricow` (see §4) use `/keys` (masked input, never echoed) and `/market` to change the trading-pair view; those two edit the file **in place, keeping your comments**, and only touch a 9-key whitelist. A key sits in the same section as its provider, so you can't mix them up.
+All config and credentials live in `$RICOW_ROOT/ricow.toml` (already in `.gitignore`; on Unix it is written `0600` — Windows has no POSIX mode, so there the write narrows the file to the current user via ACL). If the file is missing, the first command that needs it generates a commented template and tells you the path; edit it with your editor. Unknown top-level sections (e.g. leftovers from older versions such as `[ai]` / `[ui]`) are **ignored with a warning** — the file stays usable.
 
 ```toml
-[ai]                     # optional: only needed for the built-in AI assistant
-provider = "deepseek"    # built-in preset (deepseek/moonshot/zhipu/qwen/openrouter/openai/ollama), or any custom name (then base_url is required)
-model = "deepseek-flash" # for a self-hosted/proxy endpoint, add: base_url = "..."
-api_key=***              # key of that provider (same section as provider)
+schema_version = 1
 
 [exchange]               # optional: only needed for demo / live order placement
 demo_key=***                  # Binance demo (testnet) credentials
 demo_secret=***
 binance_key=***               # Binance mainnet credentials (real money)
 binance_secret=***
+
+[market]                 # trading-pair view
+show_all_pairs = false   # false: only the bStock universe; true: every TRADING pair
+
+[supervisor]             # optional: daemon restart behaviour for crashed instances
+restart_policy = "none"  # "none" | "on-failure" (max_retries / backoff_secs)
 ```
 
 **How to get a demo key**: Binance's simulated-trading (demo) platform <https://demo.binance.com/> has its own account system (separate from mainnet). Create an API key there — enable **trading only**, **never** withdrawals. Note that demo keys are **not** interchangeable with the legacy spot testnet `testnet.binance.vision`. Mainnet keys are created the same way at <https://www.binance.com> (also recommended: disable withdrawals and restrict by IP).
@@ -82,41 +83,26 @@ binance_secret=***
 
 | Mode | Command | Capital | Prerequisites |
 |---|---|---|---|
-| Backtest | `ricow backtest --strategy shannon_spot_grid --pair ETHUSDT --days 30` | none | zero config |
+| Backtest | `ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --cash 10000 --param start_price=84.35` | none | zero config |
 | Dry Run (local virtual matching) | `ricow start <name>` | none | zero config |
 | demo (Binance testnet, **real orders**) | `ricow start <name> --demo` | simulated | `[exchange].demo_*` |
-| Live (mainnet, **real money**) | strategy TOML declares `live_enabled = true` + `ricow start <name> --live --accept-risk` | real | `[exchange].binance_*` + first-use risk acknowledgement + Dry Run duration gate |
+| Live (mainnet, **real money**) | instance TOML declares `live_enabled = true` + `ricow start <name> --live --accept-risk` | real | `[exchange].binance_*` + first-use risk acknowledgement + Dry Run duration gate |
 
 demo and live both hit the real exchange API — they differ only in domain (`demo-api`/`demo-fapi` vs mainnet) and credentials, and the two credential sets **never fall back to each other**. The two live-only gates (risk acknowledgement / minimum Dry Run duration) do not apply to demo, because they protect real money.
 
-Inspect: `ricow list` / `ricow info <name>` / `ricow exposure` (cross-strategy exposure: net position and open-order count per symbol, read from the local database only) / `ricow align <name>` (live-vs-backtest alignment: the backtest metrics from the strategy's latest run card and its live fills side by side over one window — read-only, and it says "no comparable sample" rather than showing an empty table); stop: `ricow stop <name> [--close-all]` (residual open orders / positions are reported from the exchange's actual state).
-
-When the web UI is running, `GET /metrics` (same token gate as every other endpoint) exposes read-only Prometheus metrics: daemon up, instances, open orders, position sizes, latest net PnL, total fills, backtest jobs.
+Inspect: `ricow list` / `ricow info <name>` / `ricow exposure` (cross-strategy exposure: net position and open-order count per symbol, read from the local database only) / `ricow align <name>` (live-vs-backtest alignment: the backtest metrics from the strategy's latest run card and its live fills side by side over one window — read-only, and it says "no comparable sample" rather than showing an empty table); stop: `ricow stop <name> [--close-all]` (residual open orders / positions are reported from the exchange's actual state); emergency: `ricow kill [--close-all]` (stops **all** running instances, daemon keeps running).
 
 Common backtest flags: `--days` (default 90) / `--interval` (default 1h) / `--cash` (initial cash, default 100000 USDT). Futures-specific flags (`--leverage` / `--max-leverage` / `--mmr-pct` / `--funding-rate` / `--market` / `--position-mode`) and all accepted values: see `ricow backtest --help`. `--limit-fill-penetration-bps` (default `0`) tightens the optimistic limit-fill model: at `0` a bar that merely touches your limit fills the order (the historical behaviour, unchanged); at `N > 0` price must trade `N` bps through the limit. The backtest report always prints the limit-fill count and share so the assumption stays visible.
 
-### 4. Built-in AI assistant (optional)
+### 4. Strategies
 
-`ricow ai "which strategies do I have deployed?"` — natural-language status queries, backtests, and authoritative doc lookups (all **read-only**). Running bare `ricow` opens the same assistant as an interactive session (`chat`); on a fresh install it walks you through first-run setup instead (Chinese or English). Anything that writes to disk or changes a running state — deploy, replace, edit params, delete, start/stop dry run, demo & live — is **not in the tool surface**: the model can only register a pending action, and the host runs it only after **you** confirm. In the chat session a single word in the session language is enough (`确认` / `confirm`); terminal commands keep the exact verbatim phrase (e.g. `确认实盘 <name>`). Slash commands: `/help` `/history` `/lang` `/keys` `/market` `/exit`. `--plain` disables streaming output.
+Strategies are **native Rust**, compiled into the binary — there is no script layer. The built-in registry (`crates/ricow_strategies`) currently ships one strategy:
 
-### 5. Web UI (optional)
+- `shannon_neutral_grid_futures` — USDT-M futures one-way-position neutral Shannon grid (no position at start; the virtual ledger is 1:1 balanced from `start_price`, real net position swings around 0; two-sided grid orders around the balance price; a direction flag exponentially widens the trend-side spacing; cross-margin liquidation model).
 
-`ricow web` starts a built-in web page on your machine's `127.0.0.1` (random port), prints the URL with a one-time token, and tries to open your browser; from then on every conversation and action happens in the page. **The server is the very same session engine as the CLI**, just with a second front end: conversation history on the left (create / switch / delete; reopening an old session restores the last 20 turns as context), the transcript above and the input box below on the right; keywords / warnings / errors are coloured by severity, and quant terms open an explanation when clicked; the UI toggles between Chinese and English (sharing `ricow.toml`'s `[ui].lang` with the CLI). The token is random per launch and **never written to disk or logs**, and the page plus every API endpoint sit behind it (missing or wrong token always gets a `401` with no session content in the body) — in other words it is **local-only** and never exposed to your LAN or the internet.
+Each strategy carries a machine-readable **manifest** (display name, bilingual description, grouped parameter schema), which drives `ricow backtest --help`, the exported `params.json`, and any future UI. To run a built-in strategy directly (no instance file needed): `ricow run <strategy-id> --pair <pair> [--param k=v …]`. For daemon-managed instances (`start`/`stop`/`restart`), write an instance TOML at `$RICOW_ROOT/strategies/<name>.toml` (`[strategy]` + `[strategy.params]`; the full config contract is [specs/strategy-api.md](specs/strategy-api.md)). Writing your own strategy means implementing the `Strategy` trait in Rust and registering it — the library API is the single interface contract for strategy authors **and** UI developers (the Web UI was retired in 070; a front end is meant to be built against the same crates).
 
-The archives ship double-click launchers too: `启动-ricow-Web.cmd` on Windows, `启动-ricow-Web.command` on macOS (or `./启动-ricow-Web.sh`), `./启动-ricow-Web.sh` on Linux — same lookup logic as the assistant launchers, with the start line swapped to `ricow web`.
-
-### 6. Use your own AI agent (optional)
-
-If you already use Claude Code / Codex / Cursor, you don't need the built-in assistant:
-
-```
-ricow agent-kit --install        # generate the manual in the current directory (a directory can be given too)
-ricow agent-kit                  # just print the manual to the terminal
-```
-
-It writes 4 files: `AGENTS.md` (operating manual) / `SKILL.md` (Agent Skills format) / `CLAUDE.md` (one-line import) / `lua-api.md` (strategy API reference). The manual shares its source with the built-in assistant's system prompt and states that write actions (deploy / go live / close positions / change params) **must be executed by you in a terminal**. Existing files with different content are **refused**, writing nothing, so your own `AGENTS.md` is never clobbered.
-
-### 7. Network and data sources
+### 5. Network and data sources
 
 ricow **always needs to reach Binance** (public market data + signed endpoints). From mainland China use a proxy/VPN — the CLI uses `reqwest` and honours the standard proxy env vars:
 
@@ -129,16 +115,16 @@ export HTTPS_PROXY=http://127.0.0.1:7890   # your proxy (or HTTP_PROXY / ALL_PRO
 - Binance free public-market endpoints (no account needed): REST = `https://data-api.binance.vision` (klines / snapshots / history), WebSocket = `wss://data-stream.binance.vision` (real-time streams). Note: the WS endpoint is currently derived in code from the REST base URL (see `ws.rs::ws_base`); there is no standalone WS domain config yet.
 - demo (`--demo`) needs no domain config: the CLI uses `demo-api.binance.com` / `demo-fapi.binance.com`.
 
-### 8. Security notes
+### 6. Security notes
 
 - Credentials are stored in **plaintext** in `ricow.toml` (local-only, never committed; `0600` on Unix, current-user-only ACL on Windows): encryption only moves the problem ("where do you keep the decryption key?" — same file = security theatre, machine fingerprint = breaks on hardware change).
-- Never share your keys with anyone (including AI assistants) and never commit them.
+- Never share your keys with anyone and never commit them.
 - Go live small, and only after Dry Run and demo.
-- Write confirmations are **typed by you, verbatim, in an interactive terminal** — deploy `确认部署 <name>` / start demo `确认启动测试网 <name>` / first-use risk acknowledgement `确认风险` / go live `确认实盘 <name>` / stop demo `确认停止测试网 <name>` / stop live `确认停止实盘 <name>` / close positions and stop `确认平仓停止 <name>`. Phrases fed through pipes, scripts, or AI-agent tool calls are always rejected, and a bare `y`/`yes`/Enter never counts. Going live still re-runs the host-side gates (risk acknowledgement → Dry Run duration → clock pre-check) unchanged.
+- The dangerous confirmations are **typed by you, verbatim, in an interactive terminal** — go live `确认实盘 <name>` (required on every live start) / stop everything `确认停止全部` or `确认停止全部并平仓` (`ricow kill`). Phrases fed through pipes or scripts are always rejected, and a bare `y`/`yes`/Enter never counts. Going live still re-runs the host-side gates (risk acknowledgement → Dry Run duration → clock pre-check) unchanged.
 
 ## FAQ
 
-**Chinese output is mojibake / boxes in the Windows console.** The console code page is not UTF-8. Either run `chcp 65001` in that terminal first, or start through `启动-ricow-AI助手.cmd`, which does it for you (that is the whole reason the file exists). To fix it once for all consoles, turn on Windows 11's *Settings → Time & language → Language & region → Administrative language settings → Beta: Use Unicode UTF-8 for worldwide language support*.
+**Chinese output is mojibake / boxes in the Windows console.** The console code page is not UTF-8. Run `chcp 65001` in that terminal first. To fix it once for all consoles, turn on Windows 11's *Settings → Time & language → Language & region → Administrative language settings → Beta: Use Unicode UTF-8 for worldwide language support*.
 
 **Windows: "Windows protected your PC" / SmartScreen blocked it.** We do not ship a code-signing certificate (a deliberate decision, explained below). Click *More info → Run anyway*, or unblock the extracted files once and stop the prompts:
 
@@ -154,23 +140,17 @@ xattr -d com.apple.quarantine ./ricow
 
 or use *System Settings → Privacy & Security → Open Anyway*. **Why we don't sign:** an Apple Developer certificate is a paid subscription and a Windows certificate requires an organization, while the whole point of this project is "build it locally and trust the source you read" — `cargo build --release` gives you a binary nothing has to vouch for.
 
-**Linux/macOS: the launcher reports `Permission denied`.** Running or double-clicking a launcher needs the executable bit; archives normally keep it, and if it was lost, restore it once with `chmod +x ricow 启动-ricow-AI助手.sh 启动-ricow-AI助手.command` (the script prints that same hint when it finds `./ricow` present but not executable).
+**Can I run it offline?** The program itself has no cloud dependency (no telemetry, no auto-update, no hosted service). The trading core cannot run offline: backtests download real K-lines and demo/live place real orders, so Binance must be reachable (from mainland China, set `HTTPS_PROXY`).
 
-**How do I switch AI provider, or use a local model?** Edit `[ai]` in `ricow.toml`: `provider` (presets: `deepseek` (default) / `moonshot` / `zhipu` / `qwen` / `openrouter` / `openai` / `ollama`), `model`, and for anything not on that list also `base_url`. The provider's `api_key` lives in the same section. From inside the assistant, `/keys` writes provider + key + model back into the file while keeping your comments.
+**Where do my config, database and instance files live?** In `$RICOW_ROOT` — resolution order: the `RICOW_ROOT` env var → the current directory if it already contains `ricow.db`/`strategies/` → the platform default data directory. `ricow.toml` (`0600` on Unix / current-user ACL on Windows), `ricow.db`, instance TOMLs under `strategies/`, `logs/` and `run/` all live there. Strategies themselves are compiled into the binary.
 
-**Can I run it offline?** The AI part can be: `provider = "ollama"` with `base_url = "http://127.0.0.1:11434/v1"` and a model you already pulled (`ollama list`) needs no internet at all. The trading core cannot: backtests download real K-lines and demo/live place real orders, so Binance must be reachable (from mainland China, set `HTTPS_PROXY`). Only the AI endpoint is optional.
-
-**Where do my strategies, database and config live?** In `$RICOW_ROOT` — resolution order: the `RICOW_ROOT` env var → the current directory if it already contains `ricow.db`/`strategies/` → the platform default data directory. `ricow.toml` (`0600` on Unix / current-user ACL on Windows) and `ricow.db` both live there.
-
-**How big is the download, and how long does a build take?** Measured on the maintainer's machine, 2026-09-17, reported as measured rather than predicted: the `dist`-profile `ricow.exe` is 21,042,176 bytes (20.1 MiB) and the Windows `.zip` of `ricow.exe` + `README.md` + `LICENSE` is 8,614,204 bytes (≈8.2 MiB); a from-scratch build of that profile (cold cache) took 284.5 s (4m44s). Plain `cargo build --release` produces a 19,930,624-byte (≈19.0 MiB) binary. One machine, one measurement — treat these as an order of magnitude.
+**How big is the download, and how long does a build take?** Measured on the maintainer's machine, 2026-09-17, reported as measured rather than predicted: the `dist`-profile `ricow.exe` is 21,042,176 bytes (20.1 MiB) and the Windows `.zip` of `ricow.exe` + `README.md` + `LICENSE` is 8,614,204 bytes (≈8.2 MiB); a from-scratch build of that profile (cold cache) took 284.5 s (4m44s). Plain `cargo build --release` produces a 19,930,624-byte (≈19.0 MiB) binary. One machine, one measurement — treat these as an order of magnitude. (Numbers predate the 070 slimming; the binary is somewhat smaller now.)
 
 ## Repository layout
 
-- `specs/` — the single documentation tree: constitution / product / architecture / lua-api / roadmap / research / changes (SDD artefacts)
-- `crates/` — 5-crate workspace: core / binance / strategy / engine / cli
-- `strategies/spot/` / `strategies/futures/` — strategy sources (built-in examples + your own, unified): each strategy = `<id>.lua` (logic) + `<id>.toml` (manifest: display name / description / param schema for UI & CLI); built-in examples are compiled into the binary (spot: `linear_position_grid` linear position grid / `smart_position` smart portfolio; futures: `shannon_*_grid_futures` series); the `exec` components live in the engine (Rust) and are called from Lua via `exec.*`
-- Start from a built-in template with zero network: `ricow new <name> --template <template-id> --pair <pair> [--param k=v]` (omit `--template` to list all templates with their params); it writes `<name>.lua` plus a same-stem `<name>.toml` (backtest defaults persisted in the `[backtest]` section, independent per strategy). Use the `create` loop below only when you want to run your own code.
-- Writing your own strategy: `ricow create --name <name> --pair <pair> --script <file.lua>` → `ricow approve` → `ricow deploy <preview_id> --token <token>` (compile gate + real-K-line sandbox backtest; nothing is written to disk until you confirm in an interactive terminal) — see [specs/lua-api.md](specs/lua-api.md) §九
+- `specs/` — the single documentation tree: constitution / product / architecture / strategy-api (the 070 Rust library contract) / backtest / roadmap / research / changes (SDD artefacts); `lua-api.md` remains only as a historical archive
+- `crates/` — 6-crate workspace: ricow_core / ricow_binance / ricow_strategy (contract layer) / ricow_strategies (built-in Rust strategies + manifest registry) / ricow_engine / ricow (CLI binary)
+- `crates/ricow_strategies/src/` — built-in strategies: each = implementation + `StrategyManifest` (bilingual metadata + grouped param schema), registered in `registry.rs`
 - `website/` — the landing page served at <https://ricow.xyz> (plain static HTML/CSS, deployed to GitHub Pages by `.github/workflows/pages.yml`)
 - `crates/ricow/src/supervisor/` — strategy process manager (resident daemon + local control channel + instance ledger; see [specs/architecture.md §三](specs/architecture.md))
 
@@ -183,7 +163,7 @@ or use *System Settings → Privacy & Security → Open Anyway*. **Why we don't 
 | Windows x86_64 | Builds and the full unit-test suite pass in CI (`test (windows-latest)`, 2026-09-15); live/Dry Run flows have **not** been exercised on real hardware yet |
 | macOS | Not verified — no hardware available and no CI coverage yet; the code takes the `cfg(unix)` path shared with Linux |
 
-The four installers are generated from a single configuration, but only the shell installer has been exercised on a real machine (Linux); the PowerShell installer, the msi and the Homebrew formula have **not** been installed on real Windows/macOS hardware yet. What *is* verified locally: `dist plan` lists shell + PowerShell + Homebrew + msi, every archive carries `LICENSE`/`README.md`/`启动-ricow-AI助手.cmd`/`启动-ricow-AI助手.sh`/`启动-ricow-AI助手.command`, and no artifact contains an updater.
+The four installers are generated from a single configuration, but only the shell installer has been exercised on a real machine (Linux); the PowerShell installer, the msi and the Homebrew formula have **not** been installed on real Windows/macOS hardware yet. What *is* verified locally: `dist plan` lists shell + PowerShell + Homebrew + msi, every archive carries `LICENSE`/`README.md`, and no artifact contains an updater.
 
 ## Disclaimer
 

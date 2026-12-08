@@ -181,7 +181,7 @@ pub const SIGNAL_TAIL: usize = 400;
 /// 单标的路径 `ctx:klines` 的尾窗长度 (023 性能修复, 2026-09-17): 只回最近这么多根
 /// 已收盘 bar。此前每 tick 克隆**全部**已收盘 bar —— 1m × 79 天 ≈ 11.4 万根 × 11.4 万
 /// 次 tick = 10^9 级拷贝, 1m 回测根本跑不动。冻结为 100 根同时把"指标输入上限 =
-/// 100 根"固定成契约 (写入 specs/lua-api.md); 需要更长窗口的指标不走主序列。
+/// 100 根"固定成契约 (写入 specs/strategy-api.md); 需要更长窗口的指标不走主序列。
 /// 组合信号模式 (full_klines) 不受影响, 仍用 SIGNAL_TAIL = 400。
 // 注: ctx:klines 不再截断 —— 023 引入的 100 根尾窗无设计依据(2026-09-24 用户确认从未
 // 提出), 已撤销, 回测与实盘路径行为一致。常量仅保留以标记该历史行为。
@@ -308,7 +308,7 @@ pub struct BacktestContext {
     /// 组合模式 (M2): 逐 tick 收盘估值点的持仓快照 (pair, size>0, 键 = resolve_key(pair))。
     /// 与 equity_curve 每 tick 收盘点同点记录 (曲线初始点与末根补估点无快照); 单标的路径恒空。
     holdings_snapshots: Vec<Vec<(String, Decimal)>>,
-    /// 组合信号模式 (2026-09-09 bs_momentum Lua 化): 美股信号日线 (键 = resolve_key(pair),
+    /// 组合信号模式 (2026-09-09 引入): 美股信号日线 (键 = resolve_key(pair),
     /// 全量预装, 不随 tick 推进)。组合模式下 ctx:klines(pair) 返回该容器按全局 tick 时间
     /// 截断的已收盘段 (脚本永不见未来, 无前视); 容器空 = 信号通道关闭, 回落成交轨
     /// portfolio_klines/closed_klines (单标的与纯成交轨组合行为零改动)。
@@ -403,8 +403,8 @@ impl BacktestContext {
             }
             None => HashSet::from(["USDT".to_string()]),
         };
-        // 统一覆盖回写 (Y7, 2026-09-09 bs_momentum Lua 化): resolve 出最终值后写回
-        // config.params — 策略 (Lua ctx:config_f64 / Rust 通用) 读到的费率/滑点/杠杆/
+        // 统一覆盖回写 (Y7, 2026-09-09 引入): resolve 出最终值后写回
+        // config.params — 策略按名 (get_f64) 读到的费率/滑点/杠杆/
         // MMR/资金费与撮合层 FeeModel/账户模型完全同源一致 (未显式配置的默认 10bps 等
         // 也可读), 调仓预算按"净回笼口径"闭合的前提; 值 = resolve 后同源, 覆盖无害。
         for (key, v) in [
@@ -419,7 +419,7 @@ impl BacktestContext {
             config.params.insert(key.into(), ConfigValue::Float(v));
         }
         // 回测配置项写回: `[backtest].fee_side`/`min_notional` 声明后策略按名读到同源值;
-        // 未声明不写回 (Lua 自身兜底默认生效)。实盘路径由交易所实际值覆盖 (live.rs)。
+        // 未声明不写回 (策略自身兜底默认生效)。实盘路径由交易所实际值覆盖 (live.rs)。
         if let Some(v) = p.fee_side {
             config.params.insert("fee_side".into(), ConfigValue::Float(v));
         }
@@ -546,7 +546,7 @@ impl BacktestContext {
         }
     }
 
-    /// 装载美股信号线 (组合信号模式, bs_momentum Lua 化)。键 = 原始 pair 名
+    /// 装载美股信号线 (组合信号模式)。键 = 原始 pair 名
     /// (如 "TSLABUSDT"), resolve_key 归一存储; 空 map = 信号通道关闭 (现行为)。
     /// 由 runner (run_portfolio_backtest) 在 on_init 前调用; 信号线全量预装
     /// (装配层按窗口截取, 严禁全量 Nasdaq 装载), 截断发生在 klines_for。
@@ -2349,7 +2349,7 @@ impl Context for BacktestContext {
 
     fn balance(&self, asset: &str) -> Option<Decimal> {
         if self.is_futures() {
-            // 合约: quote 现金可见; base 币无现货持有概念 → None (Lua 侧为 0)。
+            // 合约: quote 现金可见; base 币无现货持有概念 → None。
             if asset == self.quote_asset {
                 Some(self.cash())
             } else {
@@ -4335,7 +4335,7 @@ mod tests {
     fn portfolio_config() -> StrategyConfig {
         StrategyConfig {
             name: "p".into(),
-            strategy_type: "lua".into(),
+            strategy_type: "test".into(),
             enabled: true,
             exchange: "binance".into(),
             params: Default::default(),
@@ -4460,7 +4460,7 @@ mod tests {
         assert!(!solo_report.equity_curve.is_empty(), "单标的亦有净值曲线");
     }
 
-    // ---- 组合信号模式 (T2 bs_momentum Lua 化: signal_klines 容器 + 全局 tick 截断) ----
+    // ---- 组合信号模式 (T2: signal_klines 容器 + 全局 tick 截断) ----
 
     const DAY: i64 = 86_400;
 
@@ -4929,13 +4929,13 @@ mod tests {
     }
 
     /// 回测配置项写回: `[backtest].fee_side`/`min_notional` 声明后写进 params 池
-    /// (策略按名读到与配置同源的值); 未声明不写回 (Lua 自身兜底默认生效);
+    /// (策略按名读到与配置同源的值); 未声明不写回 (策略自身兜底默认生效);
     /// params 池显式值 (CLI --fee-side/--min-notional 按名写回路径) 覆盖声明值。
     #[test]
     fn test_backtest_fee_side_min_notional_writeback() {
         let mk = |bt: Option<BacktestToml>| StrategyConfig {
             name: "t".into(),
-            strategy_type: "lua".into(),
+            strategy_type: "test".into(),
             enabled: true,
             exchange: "binance".into(),
             params: Default::default(),
@@ -4954,7 +4954,7 @@ mod tests {
         assert_eq!(ctx.config.get_f64("min_notional"), Some(5.0));
 
         let ctx2 = BacktestContext::new(mk(None), bal());
-        assert_eq!(ctx2.config.get_f64("fee_side"), None, "未声明不写回, Lua 兜底默认生效");
+        assert_eq!(ctx2.config.get_f64("fee_side"), None, "未声明不写回, 策略兜底默认生效");
         assert_eq!(ctx2.config.get_f64("min_notional"), None);
 
         let mut cfg3 = mk(None);

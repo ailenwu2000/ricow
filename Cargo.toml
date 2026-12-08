@@ -4,6 +4,7 @@ members = [
     "crates/ricow_core",
     "crates/ricow_binance",
     "crates/ricow_strategy",
+    "crates/ricow_strategies",
     "crates/ricow_engine",
     "crates/ricow",
 ]
@@ -16,7 +17,7 @@ rust-version = "1.88"
 # cargo-dist 的 msi 安装器(cargo wix)要求 manifest 里有 authors:
 # 它会写进 WiX 的 Manufacturer(Windows「应用和功能」里显示的名字)。
 authors = ["ailenwu2000"]
-description = "ricow —— 完全本地运行的量化策略引擎(回测 / Dry Run / 实盘), 策略用 Lua 编写, 纯本地 CLI"
+description = "ricow —— 完全本地运行的量化策略引擎(回测 / Dry Run / 实盘), 内置 Rust 原生策略, 纯本地 CLI"
 repository = "https://github.com/ailenwu2000/ricow"
 homepage = "https://github.com/ailenwu2000/ricow"
 readme = "README.md"
@@ -29,6 +30,7 @@ readme = "README.md"
 ricow_core = { path = "crates/ricow_core", version = "0.7.0" }
 ricow_binance = { path = "crates/ricow_binance", version = "0.7.0" }
 ricow_strategy = { path = "crates/ricow_strategy", version = "0.7.0" }
+ricow_strategies = { path = "crates/ricow_strategies", version = "0.7.0" }
 ricow_engine = { path = "crates/ricow_engine", version = "0.7.0" }
 
 tokio = { version = "1", features = ["full"] }
@@ -48,14 +50,9 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 hex = "0.4"
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "chrono", "rust_decimal"] }
-mlua = { version = "0.11", features = ["lua54", "send", "vendored"] }
 ta = "0.5"
-# 019: AI 助手 LLM 编排 (工具循环 / 审批门 / 流式 / 多供应商)。0.42 线锁定; 走 OpenAI 兼容通道
-rig = "0.42"
-# 025: Web UI 服务端 (内置 axum 只绑 127.0.0.1, 走 SSE 推流)
-axum = "0.8"
 # 019/低危#1: 密钥材料在内存中即时擦除 (Drop 时 overwrite 再释放) —— 进程 dump / swap / 崩溃
-# core 里不留明文残留。已在依赖树中 (rig/windows 系传递引入), 提为直接依赖不新增 crate。
+# core 里不留明文残留。已在依赖树中 (windows 系传递引入), 提为直接依赖不新增 crate。
 zeroize = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]

@@ -20,6 +20,7 @@ use rust_decimal::Decimal;
 /// 把交易所实际值写回 params 池, 覆盖回测配置声明:
 /// - `min_notional` ← exchangeInfo 该 pair 过滤器 (无过滤器则保留声明值);
 /// - `fee_side` ← 实际 maker/taker 取大者 (保守口径; 查询失败传 None = 保留声明值)。
+///
 /// 返回「声明→实际」明细行, 供调用方落日志。纯函数, 便于单测。
 pub fn apply_exchange_env(
     cfg: &mut StrategyConfig,
@@ -595,7 +596,7 @@ mod tests {
         }
         StrategyConfig {
             name: "t".into(),
-            strategy_type: "lua".into(),
+            strategy_type: "test".into(),
             enabled: true,
             exchange: "binance".into(),
             params,

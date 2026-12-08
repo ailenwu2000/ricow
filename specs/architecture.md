@@ -1,40 +1,44 @@
-# ricow 架构文档 v4.1(现状, 纯 CLI 客户端)
+# ricow 架构文档 v5.0(现状, Rust 原生策略执行工具)
 
-> 状态: ✅ 已实施(P1-P3 完成; P4 dogfood 实盘待开始, 进度见 specs/roadmap.md)
-> 职责: 本文描述**当前实际架构**(与代码逐份复核, 2026-09-16)。产品定位见 specs/product.md, 里程碑见 specs/roadmap.md。
-> 策略 API 唯一权威见 specs/lua-api.md; 回测口径唯一权威见 specs/backtest.md。
+> 状态: ✅ 已实施(070 重大转向落地: 策略改 Rust 原生实现, Lua/AI/Web 删除; 进度见 specs/roadmap.md)
+> 职责: 本文描述**当前实际架构**(与代码逐份复核, 2026-12-07)。产品定位见 specs/product.md, 里程碑见 specs/roadmap.md。
+> 策略/界面接口契约唯一权威见 specs/strategy-api.md(原 specs/lua-api.md 已废弃, 仅作历史参考); 回测口径唯一权威见 specs/backtest.md。
 
 ---
 
 ## 一、目标架构
 
-CLI 单入口直连同一引擎与同一下单路径, 安全模型一致(confirm + 固定下单频率护栏 + Dry Run 默认):
+CLI 单入口直连同一引擎与同一下单路径, 安全模型一致(confirm + 固定下单频率护栏 + Dry Run 默认); 界面由他人基于 Rust 库 API 开发(strategy-api.md), bin 不可被链接:
 
 ```
-ricow CLI (clap)
+ricow CLI (clap)  ·  第三方界面(链接库 API; bin 不可被链接)
       │
       ▼
-ricow_engine (headless 核心: 命令分发 / 回测 / 确认通道)
-      │
-      ▼
-ricow_strategy (Lua 沙箱 + ctx.* API + exec.* 组件 + 指标 / 回测 / SQLite / 固定工程护栏 order_guard: 频率 100/s + 单笔名义 ≤ 权益×10)
+ricow_engine (headless 核心: 回测 / 实盘与 DryRun / 状态持久化 / 护栏; 装载策略经 StrategyResolver 注入)
+      │                        ▲
+      ▼                        │ ricow_strategies: 内置 Rust 策略 + 工厂注册表(由调用方装配注入)
+ricow_strategy (契约层: Strategy/Context/StrategyResolver trait + 配置 + 回测上下文 + 指标库 + SQLite)
       │
       ▼
 ricow_core: Exchange trait ─► ricow_binance
                                     └─ 美股数据源: Nasdaq 官方 API(免 key; 仅日线, 供信号轨/交易日历)
 ```
 
-## 二、Workspace(5 crate)
+依赖方向: `ricow_strategies → ricow_strategy ← ricow_engine`, 无环; 引擎不依赖 ricow_strategies、不感知具体策略(进程装配: `ricow_strategy::set_resolver(&ricow_strategies::Registry)`)。
+
+## 二、Workspace(6 crate)
 
 | Crate | 角色 |
 |:--|:--|
 | ricow_core | 核心类型(Order/Position/Balance/Kline…)+ Exchange trait |
 | ricow_binance | Binance 现货 REST/HMAC/WS (place_order/cancel/account) + USDT-M 公共数据源 (`FuturesDataClient`: fapi K 线 / 首档 MMR 表) + **fapi 签名交易客户端 `FuturesClient`** (下单/账户/持仓/杠杆/双向持仓, 2026-09-04 testnet 联调新增; 域名 RICOW_BN_BASE_URL / RICOW_FAPI_BASE_URL 可配 demo 测试网) |
-| ricow_strategy | 策略引擎: Lua 沙箱 / ctx 与 exec 注册 / 指标(ta)/ 回测 / PnL / SQLite / **固定工程护栏 `order_guard` = 下单频率 100 单·秒⁻¹ + 单笔名义 ≤ 报价资产权益×10**(两条都是固定常量不进配置面; 只拦数量级笔误不拦"策略就是要重仓"。2026-09-16 019-R5 删除原 `risk.rs` 四条静态限额与装配器; **名义上限为 057-P0-D 新增, 只在 Dry Run 与实盘装配 —— 回测无实时权益基准故不装**) |
-| ricow_engine | headless 核心: Engine 命令分发 / backtest_runner(单标的 + 组合) / confirm(preview+approve)/ loader / market / **美股层 `nasdaq`(Nasdaq 日线客户端) / `us_tickers`(bStock↔美股映射, 70 只快照) / `market_class`(bStock 现货池识别, 通用能力保留: 当前无内置消费者)** |
-| ricow | 二进制 `ricow`: clap 子命令分发 + **AI 助手 `ai/`(019: 提示词、工具白名单 L0 只读 + L1 虚拟、审批门 `ToolGuard`; 会话缝 `ai/session.rs`(`ChatSession` + `SessionSink`, 零 stdio); R3/R4 对话内确认状态机 `ai/confirm.rs` 7 动作)** + **Web UI `web/`(025: axum + SSE, 只绑 `127.0.0.1`, 一次性 token; 036 起按端点族拆文件 —— 骨架与装配在 `mod.rs`(服务 `bind`/`router`/`serve`、`Hub`/`WebState`/`WebError`), 端点族各归 `assets`/`auth`(token+来源门)/`sessions`/`settings`/`trades`/`logs`/`strategies` 各自带 `routes()` 与测试, 共享测试脚手架 `test_support.rs`(仅 cfg(test)), `strategy_io`/`runs` 目录化测试体下沉 `tests.rs`)** + 首次向导 `commands/onboard.rs` + 单一配置文件读写 `commands/config_file.rs`(含 `set_values` 白名单 9 键) |
+| ricow_strategy | 契约层: `Strategy`/`Context`/`StrategyResolver` trait + 配置(`StrategyConfig`/`BacktestToml`)/ 回测上下文 / 指标(ta)/ PnL / SQLite / **固定工程护栏 `order_guard` = 下单频率 100 单·秒⁻¹ + 单笔名义 ≤ 报价资产权益×10**(两条都是固定常量不进配置面; 只拦数量级笔误不拦"策略就是要重仓"。2026-09-16 019-R5 删除原 `risk.rs` 四条静态限额与装配器; **名义上限为 057-P0-D 新增, 只在 Dry Run 与实盘装配 —— 回测无实时权益基准故不装**; 原 Lua 沙箱 `lua.rs`/`mlua`/exec 注册已于 070 整体删除) |
+| ricow_strategies | ★ 070 新 crate: 内置策略库 —— `StrategyManifest` 类型 + 工厂注册表(`registry.rs` 的 `BUILTIN`: id → manifest + 构造器)+ Rust 策略实现(当前 1 个: `neutral_grid.rs` 合约中性香农网格); 新增策略 = 新模块 + 注册表加一行(引擎/CLI/守卫零改动, 有 dummy 策略扩展性测试钉死) |
+| ricow_engine | headless 核心: Engine 命令分发 / backtest_runner(单标的 + 组合) / loader(经全局 `StrategyResolver` 路由, 070 删 `"lua"` 分支)/ market / **美股层 `nasdaq`(Nasdaq 日线客户端) / `us_tickers`(bStock↔美股映射, 70 只快照) / `market_class`(bStock 现货池识别, 通用能力保留: 当前无内置消费者)**(原 `confirm.rs` preview 机制随 070 删除, 实盘确认走 `ctrl.rs` 内联短语) |
+| ricow | 二进制 `ricow`: clap 子命令分发 + 单一配置文件读写 `commands/config_file.rs`(070 起未知段忽略 + WARN; 老配置 `[ai]`/`[ui]` 段照常解析不报错) + `strategies/catalog.rs`(注册表薄视图, 仅 id 清单)。**原 AI 助手 `ai/` 与 Web UI `web/` 模块已于 070 整体删除**(界面由他人基于库 API 开发, 契约见 strategy-api.md; bin 不可被链接) |
 
-> **内置 AI 助手已落地**(019-ai-assistant): `ricow ai` 调用用户自配的 LLM(`ricow.toml [ai]` provider+api_key)。
+> ⚠️ **070(2026-12-07): AI 助手已整体删除**(`ai/` 模块、rig 依赖与 `ricow ai`/`agent-kit` 命令下线), 以下 AI 相关段落仅作历史叙述保留。
+> **内置 AI 助手曾落地**(019-ai-assistant): `ricow ai` 调用用户自配的 LLM(`ricow.toml [ai]` provider+api_key)。
 > **LLM 接口统一为 rig 0.42 的 OpenAI 兼容通道**(2026-09-16 重审): 7 个预设(deepseek 首项, 默认模型 `deepseek-flash`; 其余为 OpenAI 兼容的主流厂商)+ custom 自定义 base_url, 供应商差异只收敛在 `ai/provider.rs` 一个文件, 无需 Anthropic 等第二通道; 不支持工具调用的模型如实报错, 不自动降级。
 > 写实动作**不作工具注册**(L2), 工具面只有只读(L0, 12 个)与虚拟(L1, 4 个)。**R3/R4(2026-09-16)**: L1 的 `request_write_confirmation` 自身不落盘不起进程, 只渲染确认块并在会话内存登记一条 pending(`Arc<Mutex<Option<PendingAction>>>`, TTL 15min); 用户在**同一交互式 tty REPL** 逐字输入短语(裸 y/yes/ok 不认)后, 由**宿主** `ChatSession` 进程内直调既有引擎内核执行 —— **7 动作**: Deploy / StartDemo / StartLive(仍须原样跑 `ctrl::live_preflight` 三判据) / AckRisk / StopDemo / StopLive / CloseLive, 完整对照表见 019 spec §七 R4。模型输出永远不进入执行分支; 改开关/改参数仍须本人终端; 单次模式/管道/外部 agent 只回终端命令。详见 `specs/changes/019-ai-assistant/spec.md` §七 R3/R4。
 > **MCP 不做**(2026-09-15 定案, 修订 product.md D12 修订 2): 单机程序, 用户已有的 agent 可直接调用本机 CLI, 生态入口 = `ricow agent-kit` 手册(019 T045–T047)。
@@ -63,45 +67,44 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
 - 合约实盘已落地(012, 2026-09-13): `BnFuturesExchange` 实现 `Exchange`(REST + `fstream` WS 盘口/用户流), 引擎按 `market` 分派装配与持仓语义(one-way / hedge), 停机兜底平仓按市场传 `reduceOnly` / `positionSide`; 时钟预检按市场取数(现货/合约服务器时间不同步, 实测差 1.5~1.9s)
 - 盘口流为**增量 diff**(合约与现货 `@depth` 一致): 按价格合并、`size=0` 删档, 严禁覆盖式替换(会缺档致 `price()` 为 None)
 
-## 四、策略层(Lua)
+## 四、策略层(Rust, 070 起)
 
-- 策略统一 Lua 5.4(mlua 嵌入式沙箱): 5 回调 `on_init/on_tick/on_fill/on_order_update/on_stop`, `on_tick` / `on_fill` 返回订单数组; ctx 为只读快照
+- 策略 = `Strategy` trait 的 Rust 实现(`ricow_strategy::strategy`): 5 回调 `on_init/on_tick/on_fill/on_order_update/on_stop`, `on_tick` / `on_fill` 返回订单 Vec; ctx 为 `&dyn Context` 只读快照。原 Lua 5.4 沙箱(mlua)已于 070 整体删除, 契约与接口面见 `specs/strategy-api.md`。
 - **事件驱动决策(034, 2026-09-26)**: 成交**立即入账**后派发 `on_fill`(不受主时钟节流); `on_fill` 可返回订单, 引擎"下单 → 撮合 → on_fill"有界递归闭环(深度上限 8 + WARN, 防"成交即市价反手"病态逻辑)。三路径同语义: 回测单标的/组合走统一 `settle_orders` 辅助(成交先于决策入账的 032 时序保持不变), dry-run 走 `handle_dry_fill`(逐笔落库/通知/状态持久化后递归), 实盘 Fill 分支 on_fill 返回订单立即提交、新成交经用户流天然闭环。不返回订单的 on_fill = 旧行为, 决策等下一次 on_tick。
 - **实盘静默期兜底心跳(035, 2026-09-26)**: 实盘 `on_tick` 原本仅由 quote 事件驱动, 流**未断但静默**时(低流动性/交易所节流)策略零决策、重挂无限推迟 —— 流断开已有保护(Quote(None) → StreamEnded 停机), 静默无兜底。035 在实盘主循环加固定 30s 心跳(`QUOTE_HEARTBEAT_SECS` 常量): 用**最后一次** orderbook 调 `on_tick` 并走与 Quote 分支**同一条**决策出口(`live_decision_tick`); 启动后从未收到 quote(orderbook 为空)时跳过, 不虚构行情事实(不 `tick_kline`、不计 ticks)。参照 Hummingbot 事件+轮询混合模式; 回测/dry-run 语义不变(034 D3 口径)。
-- **ctx.\*** API(冒号调用): 行情 / 持仓余额 / 配置参数(config_f64 等)/ 指标(基于已收盘 K 线, 无前视)/ 时间 `now()`(2026-09-11 新增, 供"每日固定时刻动作"的盘中策略)
+- **ctx API**(Rust 方法调用): 行情 / 持仓余额 / 配置参数(config_f64 等)/ 指标(ta 模块, 基于已收盘 K 线, 无前视)/ 时间 `now()`(2026-09-11 新增, 供"每日固定时刻动作"的盘中策略)/ 收益 `earn_*`(070 新增, 仅实盘与 Dry Run, 回测调用即报错)
 - **数据供给与分层纪律(030, 2026-09-24 策略/引擎分层收敛)**:
-  - **分层铁律(最高约束)**: 引擎(`ricow_engine`)/ CLI(`ricow/src/commands`)/ 绑定层(`ricow_strategy` 的 `context.rs`/`lua.rs`)**零策略参数名** —— 策略参数(如 `atr_interval`/`regime_ema_period`/`atr_mult`)只能由 Lua 策略自己读; 上述各层不得出现策略参数名字面量, 由 `crates/ricow_strategy/tests/architecture_guard.rs` 机械锁死(注入即红, 反向验证通过)。
-  - **声明式取数**: 策略在 `on_init` 用 `ctx:need_klines(role, tf, min_bars)` 声明数据需求(`primary` = 主时钟驱动逐 bar / `aux` = 辅助周期供指标), 引擎按声明拉取/重采样供给 —— 对标 QuantConnect `AddEquity` / Freqtrade `informative_pairs`; 引擎不猜 tf、不猜根数。
+  - **分层铁律(最高约束)**: 引擎(`ricow_engine`)/ CLI(`ricow/src/commands`)/ 契约层(`ricow_strategy` 的 `context.rs`)**零策略参数名** —— 策略参数(如 `atr_interval`/`regime_ema_period`/`atr_mult`)只能由策略自己读(070 起即 `ctx.config()`); 上述各层不得出现策略参数名字面量, 由 `crates/ricow_strategy/tests/architecture_guard.rs` 机械锁死(注入即红, 反向验证通过; 070 新增"注册表加一行即可装载新策略"的 dummy 策略扩展性测试)。
+  - **声明式取数**: 策略在 `on_init` 用 `ctx.need_klines(role, tf, min_bars)` 声明数据需求(`primary` = 主时钟驱动逐 bar / `aux` = 辅助周期供指标), 引擎按声明拉取/重采样供给 —— 对标 QuantConnect `AddEquity` / Freqtrade `informative_pairs`; 引擎不猜 tf、不猜根数。
   - **Time Frontier(无前视)**: 策略永远读不到当前时间点之后的数据 —— 回测由引擎逐 bar 推进 + 可见前缀裁剪, 实盘由引擎按声明预装后逐 tick 供给; 可见性由引擎单方控制, 策略无法绕过。
   - **回测/实盘对称**: 同一份策略代码在回测与实盘零改动可运行, 两路径都走「声明 → 供给 → 读」, 不允许为任一路径在引擎里硬编码。
   - **on_init 幂等约定**: 声明阶段(`on_init` 里的 `need_klines`)只依赖 config, 不依赖 balance/K 线; 回测装配会先跑一次 `on_init` 收集声明再拉数, 故 `on_init` 必须可重复调用。
-- **exec.\*** 执行组件(引擎内置 Rust 实现, 加载时注册全局表, 脚本内可覆盖): `levels` / `pullback_triggered` / `detect_quote` / `ticks_per` / `slice_due` / `side_order`
-- 内置示例**共 5 个**(**编译期 include_str! 嵌入二进制**, 登记表 = `crates/ricow/src/strategies/catalog.rs` 的 `BUILTIN`; 031 起内置与用户策略统一由 catalog 管理, 现货/合约分 `spot/`/`futures/` 目录。**逐条说明以 `catalog.rs` 与各 `.toml` 清单为准**):
-  - `strategies/spot/linear_position_grid.lua` — 现货线性仓位网格(051): 仓位 = 币市值÷总权益随价格线性分布(`[p_low,p_high]` 内 `w(p)` 线性, 区间外钳制); 逐步建仓(低于 `start_price` 分批市价买) → 事件模型限价网格(ref±Δ 两侧挂单, 任一成交全撤重挂, Δ=max(`atr_mult×ATR`, `min_spacing_pct×价格`)) → 可选动态止盈; 落位恒按当前总权益实时计算(无沉淀资金); 出界 `out_of_range`(exit 撤单停机 / wait 暂停等回界)
-  - `strategies/spot/smart_position.lua` — 现货智能持仓(多标的组合按权重维持目标占比 + 闲置 USDT 现金腿 Simple Earn 吃息)
-  - `strategies/futures/` — 合约网格系列 3 个: `shannon_grid_futures`(纯多头) / `shannon_neutral_grid_futures`(中性) / `shannon_short_grid_futures`(做空)
+- ~~**exec.\*** 执行组件(引擎内置 Rust 实现, 加载时注册全局表, 脚本内可覆盖): `levels` / `pullback_triggered` / `detect_quote` / `ticks_per` / `slice_due` / `side_order`~~ —— 070 随 Lua 体系删除(逻辑并入 Rust 策略本体)
+- 内置策略**共 1 个**(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行):
+  - `neutral_grid_futures` — 合约中性网格(071 由香农版重写为币安式固定金额双向网格, Rust 实现 `ricow_strategies/src/neutral_grid.rs`)
+  - 历史清单(Lua 时代内置, **070 全部删除**, 以下仅作历史叙述): `strategies/spot/linear_position_grid.lua` — 现货线性仓位网格(051); `strategies/spot/smart_position.lua` — 现货智能持仓; `strategies/futures/` 合约网格系列 3 个 `shannon_grid_futures`(纯多头) / `shannon_neutral_grid_futures`(中性) / `shannon_short_grid_futures`(做空)
   - ~~现货 `shannon_spot_grid` / `paired_grid` / `shannon_grid` / `shannon_virtual_grid`~~ — **已于 2026-10-09 删除**(现货只保留 linear_position_grid)
-  - **内置清单的必填参数无默认值** —— 例如 `linear_position_grid` 的 `start_price` / `p_low` / `p_high` 是 `required = true`, 不显式给值会 `[FATAL] 缺少必填参数` 停机 0 成交。直接跑内置策略前先看该策略 `.toml` 的 `params` schema。
+  - **内置清单的必填参数无默认值** —— 直接跑内置策略前先看该策略注册表 manifest 的 `params` schema; 缺必填会 `[FATAL]` 停机 0 成交(旧 `shannon_neutral_grid_futures` 的 `start_price` 即此类, 071 重写后已无必填参数)。
   - ~~`strategies/builtin/bs_momentum.lua`~~ — **已于 2026-09-11 删除** (真实 bStock 成交轨期望 ≈0:
     spot 91 天 每 bar −0.0198% / futures 220 天 +0.0367%; 七年 R1 数字含幸存者偏误不作证据);
     同批删除的还有 `bs_intraday_top5.lua`(日内 Top5, 成本算术否决)。证据见 specs/research/。
     **其引擎机制保留为通用能力**: 组合回测路径 `run_portfolio_backtest` + 组合信号模式
     (`universe` 键 / `signal_klines` / `SIGNAL_TAIL` 尾窗) + 任意 interval tick 对齐 `build_interval_ticks`,
     暂无内置消费者; 组合回测 CLI 入口随策略一并删除。
-- 用户策略: `<项目根>/strategies/<name>.toml`(实例) + `strategies/{spot,futures}/<id>.{lua,toml}`(源码 + 清单; git 忽略默认私有, 内置示例例外)
-- **单一配置文件**(019 D31, R4 修订): `$RICOW_ROOT/ricow.toml`(权限: **Unix 0600 / Windows 无 POSIX 权限位**, 写入时尽力收紧为仅当前用户 ACL —— 对外展示口径统一取 `commands/config_file.rs::permission_summary`, 不得无条件写"0600"; 进 `.gitignore`)—— `[ai]`(provider / model / base_url / max_turns / api_key)、
-  `[exchange]`(demo_key / demo_secret / binance_key / binance_secret)与 `[market]`(show_all_pairs)同文件; 该文件**即界面**(无 `ricow keyring` / `ricow setup` / 写凭据命令), 未知键硬失败。
-  **R4 起文件可写**: `commands/config_file.rs::set_values` 按行外科替换/缺键插入(**保留注释**、原子写 + 0600), 白名单 9 键, 白名单外一律拒绝 —— 入口是首次向导 `commands/onboard.rs` 与对话内 `/keys` `/market`, 仍无独立"写凭据命令"。
+- 用户策略: `<项目根>/strategies/<name>.toml`(实例配置, 机制 070 保留; `type` 填内置策略 id, 参数值写在 `[strategy.params]`)。原 Lua 源码 + `.toml` 清单的"用户自带脚本"通道已于 070 删除。
+- **单一配置文件**(019 D31, R4 修订; 070 更新): `$RICOW_ROOT/ricow.toml`(权限: **Unix 0600 / Windows 无 POSIX 权限位**, 写入时尽力收紧为仅当前用户 ACL —— 对外展示口径统一取 `commands/config_file.rs::permission_summary`, 不得无条件写"0600"; 进 `.gitignore`)—— `[exchange]`(demo_key / demo_secret / binance_key / binance_secret)与 `[market]`(show_all_pairs)同文件; 该文件**即界面**(无 `ricow keyring` / `ricow setup` / 写凭据命令), 已知段内未知键硬失败, **未知顶层段(含历史遗留 `[ai]` / `[ui]` / `[[ai_key]]`)070 起忽略 + WARN**(老配置照常解析不报错)。
+  **文件可写**: `commands/config_file.rs::set_values` 按行外科替换/缺键插入(**保留注释**、原子写 + 0600), 白名单 7 键(原 ai 两键随 070 删除), 白名单外一律拒绝 —— 入口是首次向导 `commands/onboard.rs`(对话内 `/keys` `/market` 入口随 AI 于 070 删除), 仍无独立"写凭据命令"。
   目录顺序: `RICOW_ROOT` env > 当前目录(含 `ricow.db`/`strategies/`)> 平台数据目录。
 
 ## 五、CLI
 
-命令集(**以 `ricow --help` 实测为准**, 2026-10-18):
+命令集(**以 `ricow --help` 实测为准**, 2026-12-07; 原 `create` / `new` / `approve` / `deploy` / `ai` / `agent-kit` / `web` 已于 070 删除):
 `start [--demo]` / `stop [--close-all]` / **`kill [--close-all]`**(057-G4: **紧急按住全部** —— 停止所有运行中实例但 **daemon 继续活着**; 与 `Request::Shutdown` 严格区分(那个停完连 daemon 一起退)、与 `stop --close-all` 分工不同(那个平单个实例的仓, 本命令按全部实例); 串行逐个 `self.stop`, `close_all` 默认 false, 确认走逐字短语 `确认停止全部` / `确认停止全部并平仓` —— 裸 `y` 不认; `stopped == 0` **不套"已全部停止"头衔**) / `restart`(056: **先判后停** —— 调闸不过就不动现有实例, 避免被拒策略"先停掉再拒绝启动"、带未平仓敞口静默下线) / `list` / `status [name]` / `info` / `fills` / **`exposure`**(037) / **`align`**(038) / `logs` / `run [--live|--demo]` /
-`backtest` / **`optimize`**(C8: 多维参数寻优, 与 Web 端点共用同一展开/护栏) / `ticker` / `orderbook` / `pairs [--market] [--all]` / `create` / **`new`**(按内置模板脚手架生成新策略) / `approve` / `deploy` / `db` / `daemon {start|stop|status|run}` /
-**`ai`**(019: 内置 AI 助手, 交互 / 单次 / `--plain`)/ **`agent-kit`**(019: `ricow agent-kit [--install [目录]]` 生成给外部 agent 的手册 —— AGENTS.md / SKILL.md / CLAUDE.md / lua-api.md, 与内置 AI 同源)/ **`web`**(025: Web UI 模式 —— 启动内置网页, 浏览器里完成全部对话与操作); `mcp` **不做**(2026-09-15 定案)。
+`backtest` / **`optimize`**(C8: 多维参数寻优) / `ticker` / `orderbook` / `pairs [--market] [--all]` / `db` / `daemon {start|stop|status|run}`; `mcp` **不做**(2026-09-15 定案)。
 
-**裸入口(019 R4)**: `ricow` 不带子命令 → 直接进对话(`commands::chat`); 缺 AI key 且非本地 ollama 时先走首次向导(`commands::onboard`: 供应商选择 → 静默录入密钥 → 可选连通校验 → 外科式写回 `ricow.toml`), 币安凭据可跳过后用 `/keys demo` 补录。非 tty 一律双语报错 + 打印配置路径, exit 1(不静默降级)。原 clap 子命令全部保留, 变成同一 `ChatSession` 的薄壳。对话内斜杠命令: `/keys [ai|demo|live]` 查看/静默录入密钥(只回显尾 4 位)、`/market [bstock|all]` 查看/切换交易对视野(`[market] show_all_pairs`)。
+**裸入口**: `ricow` 不带子命令 → 打印帮助(070 起; 原 019 R4 的"直接进对话"随 AI 助手删除 —— 曾为 `commands::chat` REPL + 对话内 `/keys` `/market` 斜杠命令, 首次向导 `commands::onboard` 保留)。
+
+> ⚠️ **070(2026-12-07): 内置 Web UI 已整体删除**(`web/` 模块、`ricow web` 命令与全部端点/页面下线; 界面由他人基于库 API 开发, 契约见 `specs/strategy-api.md`)。以下 025~052 各段仅作历史叙述保留。
 
 **Web UI 接入点(025)**: `ricow web` 在 `127.0.0.1` 上起内置 axum 服务(端口 0 = 系统分配空闲端口), 启动时生成**一次性 token**(`uuid` v4, 不落盘、不进日志, 进程退出即失效)并把带 token 的 URL 打印到终端, 同时尝试打开浏览器(Windows `cmd /C start` / macOS `open` / Linux `xdg-open`, 打开失败只 warn 不影响服务)。**全部端点(含静态资源)都在 token 中间件之后** —— 无 token 或错 token 一律 `401` 且**响应体不含任何会话内容**(D3 / FR-002); token 走 `Authorization: Bearer` 或 `?token=`, 页面里 `style.css` / `app.js` 的 URL 由服务端按本次请求的 token 回填。**来源门(036)**: 同一道 `require_token` 中间件内, token 校验之后对**写方法**(`POST/PUT/PATCH/DELETE`)加 `Origin`(缺失退 `Referer`)回环白名单 —— 非回环来源一律 `403` 空体(理由: token 因 `EventSource` 限制出现在 URL 查询串, 可能经 Referer 外流, 来源门挡住"别的站点拿着 token 发写请求"); 读方法不设限(curl/脚本可用), 两者都没有 → 放行(非浏览器请求)。
 
@@ -173,13 +176,9 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
 
 ~~`keyring`~~ / ~~`setup`~~ / ~~`credentials`~~ / ~~`config`~~ —— 2026-09-14 随单一配置文件方案**全部删除**(019 D31: 文件即界面)。
 
-- 建策略(002, 写操作不得一步落盘): `ricow create --name <n> --pair <p> [--script <file|->] [--param k=v] [--days N] [--interval] [--market spot|futures]`
-  —— 编译门禁 → 真实 K 线沙箱回测 → 打印报告 + `preview_id`(**不写任何策略文件**);
-  `ricow approve <preview_id>`(人工批准: 打印**确认块**(动作/目标/关键参数/后果), 要求**逐字输入** `确认部署 <策略名>` —— 裸 `y` 不接受, **且必须来自交互终端**(stdin 非终端即拒绝: 管道/脚本/agent 工具调用喂入的短语一律无效, 019 spec §七 R2 已实现); 通过后发一次性 token, 15 分钟有效)→ `ricow deploy <preview_id> --token <t>`
-  —— 落盘 `strategies/<name>.toml`(`params.script_path` 指向)+ `strategies/<name>.lua`; 同名策略存在即拒绝(不覆盖)
-  > **确认渠道(023)**: 上述逐字短语**仅终端渠道**; 对话渠道(`ricow` REPL / `ricow ai`)的确认词是**当前语言的单个口语词**(`确认`/`确定`/`同意` · `confirm`/`confirmed`, 只认当前语言, 刻意不含 `y`/`yes`/`ok`/空)。只读动作(回测 / 查询 / 预览)不需确认; 写操作(13 类)统一收敛到唯一入口 `request_write_confirmation`, 由用户当场确认后交宿主进程执行 —— LLM 的写实工具面仍为空。
+- ~~策略创建(002, 写操作不得一步落盘): 提交 → 编译门禁 → 沙箱回测 → preview → `ricow approve`(一次性 token) → 部署~~ —— **070 整体删除**: 策略由开发者用 Rust 编写并测试(内置于 `ricow_strategies`), 用户只做配置与运行; `create`/`new`/`approve`/`deploy` 命令、preview 机制与 `ricow_engine/src/confirm.rs` 一并下线。改运行态的写操作(实盘启动/一键全平/改交易开关)仍须交互终端逐字确认(裸 `y` 不认, stdin 非终端即拒绝; 对话渠道确认词随 AI 于 070 删除, 只剩终端单渠道)。
 - 首次使用风险确认(018, product.md §十): 实盘启动前一次性确认 —— 未确认时**拒绝启动**并打印披露要点(仅供学习/无止损与选品责任/先 Dry Run + 子账号小额/不代管资金密钥)与确认方式; `--accept-risk` 确认一次后记入 `$RICOW_ROOT/risk_ack.json`(带 schema 版本, 披露实质变更可递增触发重新确认)。判定顺序: **风险确认 → Dry Run 时长门禁 → 时钟预检**(未确认时零交易所往返); Dry Run/回测不受影响
-- 交易对视野(019 R4/D5): `ricow pairs [--market spot|futures] [--all]` —— 默认视野 = bStock 现货(`<base>BUSDT`, XxxB × EQUITY 白名单交叉)+ 股票永续(`<base>USDT`, TRADIFI_PERPETUAL); `--all` 见全量。免 key 公共端点, 进程内 TTL 缓存 + 输出截断并报告总数; 同一视野由对话内 `/market` 与 L0 工具 `list_pairs` 共用
+- 交易对视野(019 R4/D5): `ricow pairs [--market spot|futures] [--all]` —— 默认视野 = bStock 现货(`<base>BUSDT`, XxxB × EQUITY 白名单交叉)+ 股票永续(`<base>USDT`, TRADIFI_PERPETUAL); `--all` 见全量。免 key 公共端点, 进程内 TTL 缓存 + 输出截断并报告总数(对话内 `/market` 与 L0 工具入口随 AI 于 070 删除)
 - Dry Run 虚拟本金可配(016): `params.initial_cash`(缺省 100000) —— 用小资金同口径预演, Dry Run 的权益口径才与实盘可比; 非法值报错不静默回落; 启动打印本金额
 - Dry Run 起点与实盘时长门禁(002): 首次 Dry Run 启动时把 `dry_run_started_at`(ISO8601)写入策略 TOML;
   实盘启动要求 Dry Run 累计 ≥ `params.min_dry_run_hours`(默认 24 小时, 设 0 关闭), 不足则**拒绝启动**(不降级)
@@ -201,8 +200,8 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   - 数据缺口校验(038 P1-D): 取数后按周期步长扫 `open_time` 连续性, 有缺口即**硬报错**(列前 5 处 + 如实说明"另有 N 处未列出"),
     不再拿稀疏 K 线静默回测出一份看着正常的报告
   - 数据源按市场分支: 现货走交易所 REST; 合约 (futures) 走 fapi 公共数据源 (K 线; MMR 按 symbol 内置首档表,表外回落 1.0%)
-  - 直跑模式: `--strategy {<内置 id>|lua}` — 内置 id 经 `strategies::catalog::find` 命中后, 由 `commands/mod.rs::resolve_builtin_script` 注入**编译期嵌入**的 Lua 源码并把 type 改 `lua`(需 --pair, 同时按清单回填 `market`/`position_mode`/杠杆与参数默认值); 内置 id 清单见 `strategies/catalog.rs::BUILTIN`(共 5 个: `linear_position_grid` / `smart_position` / `shannon_grid_futures` / `shannon_neutral_grid_futures` / `shannon_short_grid_futures`)
-  - 部署模式: `--strategy <name>` 命中 `strategies/<name>.toml` 加载(`script_path` 引用文件或内嵌 `script`)
+  - 直跑模式: `--strategy <内置 id>` — 经 `ricow_strategies` 注册表 manifest 回填 `market`/`position_mode`/杠杆与参数默认值(bin 侧 `commands/mod.rs::resolve_builtin`; 原 `|lua` 分支与 `resolve_builtin_script` 注入 Lua 源码已随 070 删除); 内置 id 清单见 `ricow_strategies::ids()`(共 1 个: `neutral_grid_futures`)
+  - 实例配置模式: `--strategy <name>` 命中 `strategies/<name>.toml` 加载(`type` 填内置策略 id, 参数值在 `[strategy.params]`; 原 `script_path`/内嵌 `script` 的 Lua 通道已随 070 删除)
 - 启动: `ricow start <name>`(经 daemon 后台运行) / `ricow run <name>`(前台调试; 默认 Dry Run, TOML `enabled=false` 拒绝启动)
 - ~~选币: `ricow scan …`~~ —— **已于 2026-09-15 删除**(020-platform-scope-trim: 选币/研究入口与"运行策略的平台"定位正交; 用户拍板删除, 不留废弃代码)
 
@@ -210,7 +209,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
 
 - `RICOW_ROOT`(数据目录, 决策 D4): 显式覆盖 > 当前目录已有 `ricow.db`/`strategies/` 时沿用现状 > 平台标准目录
   (Windows `%APPDATA%\ricow` / macOS `~/Library/Application Support/ricow` / Linux `$XDG_DATA_HOME|~/.local/share`+`/ricow`)
-- `RICOW_DB`(默认 `RICOW_ROOT/ricow.db`): SQLite, **共 11 张表** — `klines`(交易所 K 线缓存, **主键含 `market` 维度**隔离现货/合约)/ `fills`(成交, 含 `strategy_id`)/ `strategy_state`(策略断点续接状态)/ `pnl_snapshots`(盈亏快照)/ `previews`(写操作预览)/ `us_klines`(美股 Nasdaq 日线, 信号轨与交易日历; **缓存不回源, 需手工增量补最后若干天**)/ `funding_fees`(资金费流水, `tran_id` 幂等)/ `web_sessions` + `web_messages`(025: 会话与对话流水, 外键级联删除)/ `orders` + `positions`(026: 订单与当前持仓, 各带 `mode`)
+- `RICOW_DB`(默认 `RICOW_ROOT/ricow.db`): SQLite, **共 11 张表** — `klines`(交易所 K 线缓存, **主键含 `market` 维度**隔离现货/合约)/ `fills`(成交, 含 `strategy_id`)/ `strategy_state`(策略断点续接状态)/ `pnl_snapshots`(盈亏快照)/ `previews`(写操作预览; preview 机制已于 070 删除, 表仅留在 schema)/ `us_klines`(美股 Nasdaq 日线, 信号轨与交易日历; **缓存不回源, 需手工增量补最后若干天**)/ `funding_fees`(资金费流水, `tran_id` 幂等)/ `web_sessions` + `web_messages`(025: 会话与对话流水, 外键级联删除; **Web UI 已于 070 删除, 两表仅留在 schema, 无写入方**)/ `orders` + `positions`(026: 订单与当前持仓, 各带 `mode`)
   > 表清单以 `crates/ricow_strategy/src/db.rs` 的**基线建表块**为准(共 **11 张表**; 该块内 `CREATE TABLE IF NOT EXISTS` 语句 11 条 —— 注意文件里第 12 处同名文字是**注释**, `grep -c` 会多数一条)
   > **schema 版本化(035, 2026-10-03)**: 迁移由 `PRAGMA user_version` 驱动(`SCHEMA_VERSION` 常量)。
   > `migrate()` 分两步: ① **幂等基线建表**(全新库直接建出最新结构); ② **版本迁移**(仅 `v < SCHEMA_VERSION` 时执行并推进版本号)。
@@ -221,9 +220,9 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   > ⚠️ 多进程共享同一 `ricow.db` 的并发写依赖 WAL + `busy_timeout`(sqlx 默认 5s): 实测 3 进程 × 200 事务在 busy_timeout=5s 下全部成功, =0 时失败 83%(`.hermes`→已归档 `specs/research/process-model-probe-2026-09.md` §四)。**不得把 `busy_timeout` 设为 0, 也不得把数据目录放在网络盘/云同步盘**(SQLite WAL 明确不支持网络文件系统)
 - `RICOW_ROOT/logs/`: `<name>.log`(策略进程 stdout/stderr 追加日志; 启动时 >10MB 轮转 `.log.1`)与 `daemon.log`
 - 密钥: 单一明文配置文件 `ricow.toml`(Unix 0600 / Windows 仅当前用户 ACL; 019 D31/R4; OS Keyring 与 headless 加密文件 fallback 已于 2026-09-14 移除)
-  > 段清单(`SECTION_LIST`, 未知段**硬拒**而非忽略): `[ai]` / `[exchange]` / `[market]` / `[ui]` / **`[supervisor]`**(038 P1-C) / `[[ai_key]]` / `[[exchange_key]]`。`schema_version` 为顶层标量。
+  > 段清单(`SECTION_LIST`): `[exchange]` / `[market]` / **`[supervisor]`**(038 P1-C); **070 起未知顶层段(含历史遗留 `[ai]` / `[ui]` / `[[ai_key]]` / `[[exchange_key]]`)忽略 + WARN, 不再硬拒**(已知段内未知键仍硬失败)。`schema_version` 为顶层标量。
 
-### 交易可见性(026, 2026-09-19)
+### 交易可见性(026, 2026-09-19; Web 端点与 AI 工具面已于 070 删除, 以下作历史叙述, 落库时点与表结构仍有效)
 
 - **落库时点**(引擎侧, 与下单/回报同一处调用): `orders` 在下单提交 / 订单状态变化 / 成交回报时 `upsert_order`; `positions` 在成交后刷新持仓时 `upsert_position`; `pnl_snapshots` 在**每笔成交后**写一条(`insert_pnl_snapshot`), 永久保留 —— 面板与 AI 都由这些行重建, 不做二次推断。
 - **数据源口径(D1)**: **本地库是唯一来源**。`/api/trades/*` 只读 `ricow.db`, 不直连交易所; 运行中与已停机一视同仁(停机后仍能看最后状态, 并标注"截至 <时间>")。
@@ -261,7 +260,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
 - **下单延迟度量(P1-F)**: `ricow_engine/src/latency.rs::summarize`(纯函数, 分位数用 nearest-rank: `ceil(n × p).max(1)`,
   **不碰 `Instant`** —— 见 CI 红线 5)。实盘主循环与停机兜底平仓两处下单点计时, 收尾计入 `RunOutcome.order_latency` 并打印
   p50 / p95 / p99 / max。**只测 `place_order` 往返**(不含行情推送与策略计算, `report_line` 里写明了这一点) —— 标签比指标本身更重要。
-- **Prometheus 只读端点(P1-B)**: `GET /metrics` 挂在**既有 web 服务**上(**不新开端口**), 与全部端点同一道 token 门
+- **Prometheus 只读端点(P1-B; 070 随内置 Web 删除)**: `GET /metrics` 曾挂在**既有 web 服务**上(**不新开端口**), 与全部端点同一道 token 门
   (无 token `401` **空体**, 不解释原因)。手写暴露格式, **不引 `prometheus` crate**(宪法"少而精")。指标:
   `ricow_daemon_up` / `ricow_instance{name,mode}` / `ricow_open_orders{strategy}` / `ricow_position_size{strategy,pair,mode}` /
   `ricow_net_pnl{strategy}` / `ricow_fills_total` / `ricow_backtest_jobs{state}`。
@@ -297,12 +296,12 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
 
 - 新增 `CoreError::Db(String)`(与 `Exchange` 分开: 数据库故障不是交易所故障, 上层可按变体区分)。
 - `SqlxResultExt::core()` 在存储边界把 `sqlx::Error` 一次归一到 `CoreError`; 上层不再手工 `map_err(|e| CoreError::Exchange(e.to_string()))` 猜错误种类(约 16 处已替换)。
-- 长跑服务的锁毒化面(`multiframe.rs` / `web/backtest_jobs.rs`)改 `lock_or_recover` —— 单点 panic 不再级联成"后续请求全失败"。
+- 长跑服务的锁毒化面(`multiframe.rs` / `web/backtest_jobs.rs`, 后者已随 070 删除)改 `lock_or_recover` —— 单点 panic 不再级联成"后续请求全失败"。
 
 ## 七、安全模型
 
-- 写操作强制确认: `create_strategy` 提交 → Lua 编译门禁 → 沙箱回测 → preview → `ricow approve`(一次性 token 重放)→ 部署运行
-  > ✅ 现状(2026-09-13, 002 落地): `ricow create`(门禁 → 真实 K 线沙箱回测 → preview)→ `ricow approve`(人工批准, 一次性 token)
+- 写操作强制确认(070 口径): 策略创建/部署链(提交 → 编译门禁 → 沙箱回测 → preview → approve → 部署)随 Lua/AI 体系删除; 改运行态的写操作(实盘启动 / 一键全平 / 改交易开关)仍须交互终端逐字长短语确认(裸 `y` 不认)
+  > 历史(2026-09-13, 002 落地; **070 已删除**): 曾为 `ricow create`(门禁 → 真实 K 线沙箱回测 → preview)→ `ricow approve`(人工批准, 一次性 token)
   > → `ricow deploy`(落盘 `<name>.toml` + `<name>.lua`, 同名拒绝覆盖)。引擎侧 `Engine::create_strategy_preview` /
   > `backtest_and_preview` / `ricow_engine::execute_strategy` 与 CLI 同源; AI 客户端只读 `specs/lua-api.md` 写代码, **无法自行批准**。
 - Dry Run 时长门禁(002): 实盘启动额外要求该策略 Dry Run 累计 ≥ `params.min_dry_run_hours`(默认 24 小时 = 覆盖三个交易时段的一个完整日周期;
@@ -310,7 +309,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   Dry Run / 回测 / 沙箱不受此门禁影响。
 - **平台不做投资判断**(2026-09-16, 019-R5; 宪法 §安全要求已同步修订) —— 赚赔政策属于策略, 平台只做执行 + 数据 + 门禁 + 状态:
   - **已删除**: `risk.rs` 的四条静态限额规则(最大持仓 / 单日最大亏损 / 最小订单 / 最大滑点)、`RiskSettings` / `RiskEngine` 装配器、`config.rs` 的 `RiskConfig` 与 `validate_risk()`、死模块 `scheduler.rs`; 老策略 TOML 残留的 `[risk]` 段与 `risk_*` 参数被 serde 忽略(**不再生效**, 装载不报错), 不做迁移脚本。
-  - 策略自管: 用只读 `ctx:net_pnl()` / `ctx:equity()` 实现止损/回撤/仓位政策(内置 `linear_position_grid` 的动态止盈为参考写法); ~~平台级两级亏损熔断~~ 已于 2026-09-15 删除(020)。
+  - 策略自管: 用只读 `ctx.net_pnl()` / `ctx.equity()` 实现止损/回撤/仓位政策(内置 `neutral_grid_futures` 的爆仓即停机为参考写法); ~~平台级两级亏损熔断~~ 已于 2026-09-15 删除(020)。
   - **保留**: 固定工程护栏 `ricow_strategy::order_guard` —— 三条 `place_order` 顶部拦截两条规则, **判定顺序刻意 = 先频率后名义**(`guard_check`):
     1. **下单频率上限**: 滑动窗口 1s, 固定 100/s, 计数对全部 pair 共享, 防 bug 风暴下单被交易所限流封禁。**回测 / Dry Run / 实盘三条路径同一装配**。
     2. **单笔名义上限**(057-P0-D 新增): `NOTIONAL_LIMIT_MULTIPLE = 10`, 单笔名义 > 报价资产权益 × 10 即拒。**只拦数量级笔误**(把 1000 当 0.1、漏小数点), **不拦"策略就是要重仓"** —— 那是仓位政策 = 投资判断。权益**只取报价资产余额, 不加持仓市值**(逐仓/全仓/标记价各市场口径不同, 算不准反误拒); **取不到即放行**(没基准时拒单会把正常下单误拒, 比不拦更坏)。
@@ -325,6 +324,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   实盘三判据(018 风险披露确认 → 002 Dry Run 时长门禁 → 008 时钟预检)顺序与判据**未改动**。
   > **R4(2026-09-16)**: 该短语现在也可在**对话内**输入(`ricow` REPL / `ricow ai`, 仍须交互式 tty); 执行由宿主进程内直调 `ctrl::live_preflight` → `start_daemon(live, confirmed)`, **三判据一条不少、顺序一字未改**。停 demo/实盘与 `--close-all` 平仓同理(短语见 019 spec §七 R4 表)。
   > **R5-023(2026-09-18)**: 对话渠道的确认词由"逐字长短语"改为**当前语言的口语词**(`确认`/`确定`/`同意` · `confirm`/`confirmed`, 只认当前语言); 本节**终端门禁**的逐字短语与 `live_preflight` 三判据**一行不改**。执行链路不变: 宿主进程内直调 `ctrl::live_preflight` → `start_daemon(live, confirmed)`。
+  > **070(2026-12-07)**: 对话渠道随 AI 助手删除, 终端逐字短语恢复为唯一确认渠道; 上述 R4/R5-023 两条仅作历史叙述。
 - **demo 运行模式**(019 T062): `ricow run|start <name> --demo` —— 真实调用币安**模拟交易(demo)**平台下单接口(无真实资金),
   因此**不适用**实盘三判据, 但仍需 demo 凭据、并按 **demo 服务器**做时钟预检; `--demo --live` 同时给直接拒绝; 台账与 CLI 文案均标注 `测试网模拟盘(demo)`。
 - 实盘启动前**时钟预检**: 本机超前交易所服务器 >1000ms 或滞后 >4000ms → 拒绝启动并打印对齐步骤(币安对签名请求超前 >1s 直接拒绝, 见 `specs/testnet.md`); 取数走公共 `/api/v3/time`
@@ -348,10 +348,10 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   因此默认 `none`(与加这项之前一字不差), 且它的读取**只降级不放大**: 非法值/类型错/读失败一律当"关闭"并 warn,
   绝不"猜用户想开"。**重启不绕过任何实盘前置**: 走既有 `Server::start`, 于是风险确认 / Dry Run 时长门禁 / 时钟预检 /
   启动挂单接管(037 P0-A)**一条不少**; 只多一层"这是第 N 次自动重启"的计数与线性退避(`base × N`)。
-  主动停机**结构性**不会触发(见 §六 038 小节)。这条开关**不进 Web 可写面**的理由与 `ai.allow_custom_base_url` 相同 —— 改文件即人工确认。
-- **`GET /metrics` 只读且不越权**(038 P1-B): 与全部端点共用一道 token 门, 无 token `401` **空体**; 数据源只有本地库 + daemon 台账,
+  主动停机**结构性**不会触发(见 §六 038 小节)。这条开关**不进 Web 可写面**的理由与 `ai.allow_custom_base_url` 相同 —— 改文件即人工确认(070 后 Web/AI 面已下线, 此纪律仍指"改配置文件即人工动作")。
+- **`GET /metrics` 只读且不越权**(038 P1-B; 端点已随 070 删除 Web 服务下线): 曾与全部端点共用一道 token 门, 无 token `401` **空体**; 数据源只有本地库 + daemon 台账,
   **不读密钥、不落盘、不直连交易所、不触发任何动作**; 明确不暴露对账修正次数(未持久化, 暴露即假数字)、单号、密钥、策略源码。
-- Lua 沙箱: 无 os/io/require/loadstring/pcall, 指令预算 1M/tick, 内存 64MB
+- ~~Lua 沙箱: 无 os/io/require/loadstring/pcall, 指令预算 1M/tick, 内存 64MB~~ —— 070 随 Lua 体系整体删除(策略为 Rust 原生代码, 无脚本沙箱)
 - 网络: 仅交易所 API + 美股行情(Nasdaq 官方); 无遥测、无自动更新
 
 ## 八、~~选币 scan~~(已于 2026-09-15 删除)
@@ -363,8 +363,10 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
 
 ## 九、测试策略
 
+> ⚠️ 070(2026-12-07)后基线以 `cargo test --workspace` 实跑为准; Web/AI 相关门禁(web_frontend_check.mjs / e2e_web.py / probe_web_ui.mjs / demo_walk.py)已随模块删除下线, 以下基线数字为历史记录。
+
 - 交易流程: BN testnet(demo 环境)真实调用, 禁 mock Exchange 替身、禁假 token、禁主网下单(requirements 第七节硬性纪律)
-- 纯逻辑(指标 / 打分 / 参数校验 / 撮合记账): 单元测试, 已知向量
+- 纯逻辑(指标 / 打分 / 参数校验 / 撮合记账 / Rust 策略状态机): 单元测试, 已知向量
 - **基线(2026-10-25, 067 时钟预检抗抖动 + demo 真机走查固化后整仓实跑)**: `cargo test --workspace --no-fail-fast` = **1093 passed / 0 failed / 22 ignored**(全目标零失败)。
   - 067 新增测试 5 条(全在 `ricow_engine`): `pick_clock_sample` 3 条(**按 RTT 选**而非"偏差看起来最合理" / 空输入 → `None` / 单样本)+ `clock_samples_agree` 1 条(含边界)。
   - **真机**: demo 测试网(`demo-api.binance.com`)**真实下单闭环全绿** —— 铁证 = 对测试网**签名查询** `openOrders` 返回我们下的那一单(`orderId 13867234208` / `status NEW` / `price 1875.54`), 停机后二次查询 `[]`(干净撤单); 引擎 `submitted=1 canceled=1 下单失败=0` / `tick=17`; 浏览器 `page_errors=0` 且**无 5xx**。走查已固化为 `scripts/demo_walk.py`(退出码 0=全绿 / 1=有 FAIL / 2=环境故障)。
@@ -486,11 +488,11 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
 | CLI | clap v4 |
 | 异步 | tokio + reqwest + tokio-tungstenite |
 | 存储 | SQLite(sqlx 0.8) |
-| 脚本 | mlua 0.11(Lua 5.4, vendored) |
+| 脚本 | ~~mlua 0.11(Lua 5.4, vendored)~~ —— 070 删除, 策略为 Rust 原生代码(`ricow_strategies`) |
 | 指标 | ta 0.5 |
 | 数值 | rust_decimal(金额/价格) |
 | 密钥 | 单一配置文件 `ricow.toml`(明文; Unix 0600 / Windows 仅当前用户 ACL; 取舍理由见 §七 与 README) |
-| AI 助手 | rig 0.42(`rig-core`/`rig-agent`) + reqwest; **rustls crypto provider 进程启动时显式安装**(019: 依赖图内 aws-lc-rs 与 ring 并存时, 用户数据流 WS 会在建 TLS 时 panic) |
+| AI 助手 | ~~rig 0.42(`rig-core`/`rig-agent`)~~ —— 070 删除(内置 Web UI 同批下线); rustls crypto provider 进程启动时显式安装保留(依赖图内 aws-lc-rs 与 ring 并存时, 用户数据流 WS 会在建 TLS 时 panic) |
 
 ## 十一、CLI 残留与文档-实现缺口
 

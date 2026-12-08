@@ -1,30 +1,24 @@
 //! 策略装载: 从配置实例化策略。
 //!
-//! 策略层统一 Lua: 内置策略与用户策略均为 Lua 脚本, 由 CLI 层
-//! (resolve_builtin_script / script_path) 注入 `script` 参数后,
-//! 这里只做 LuaStrategy 实例化。
+//! 070 起策略由 Rust 编写: 按 `strategy_type` 经进程装配的工厂注册表
+//! ([`ricow_strategy::StrategyResolver`], 具体实现 = `ricow_strategies::Registry`)
+//! 路由到策略工厂。引擎不依赖 ricow_strategies, 由调用方在启动时注入。
 //!
-//! 历史注记 (2026-09-11 下线): 首个 Lua 组合策略 bs_momentum 已删除 (真实成交轨期望 ≈0,
+//! 历史注记 (2026-09-11 下线): 首个组合策略 bs_momentum 已删除 (真实成交轨期望 ≈0,
 //! 每 bar spot −0.0198% / futures +0.0367%, 不合格)。组合回测入口与 signal_klines 装载
 //! 机制保留在 ricow / ricow_strategy (通用能力, 暂无内置消费者)。
 
 use ricow_core::{CoreError, CoreResult};
-use ricow_strategy::{LuaStrategy, Strategy, StrategyConfig};
+use ricow_strategy::{Strategy, StrategyConfig};
 
-/// 根据配置实例化策略 (全部为 Lua; 内置名经 CLI 层 Lua 化后以 lua 类型到达)。
+/// 根据配置实例化策略 (内置 Rust 策略经注册表路由)。
 pub fn load_strategy(config: &StrategyConfig) -> CoreResult<Box<dyn Strategy>> {
-    match config.strategy_type.as_str() {
-        "lua" => {
-            let code = config.get_str("script").ok_or_else(|| {
-                CoreError::InvalidArgument("lua 策略需要 'script' 参数 (lua 代码字符串)".into())
-            })?;
-            ricow_strategy::lua::validate_script_source(code)
-                .map_err(CoreError::InvalidArgument)?;
-            let strategy = LuaStrategy::from_source(code, config.clone())
-                .map_err(CoreError::InvalidArgument)?;
-            Ok(Box::new(strategy))
-        }
-        other => Err(CoreError::InvalidArgument(format!("unsupported strategy type: {other}"))),
+    match ricow_strategy::resolver() {
+        Some(r) => r.create(&config.strategy_type, config),
+        None => Err(CoreError::InvalidArgument(format!(
+            "unsupported strategy type: {}",
+            config.strategy_type
+        ))),
     }
 }
 
@@ -56,18 +50,8 @@ mod tests {
     }
 
     #[test]
-    fn test_script_as_filename_gets_actionable_error() {
-        // 实测坑: script = "x.lua" 会被当代码编译 → 报难懂的 syntax error; 现在给可执行指引
-        let mut c = config("lua");
-        c.params.insert("script".into(), ricow_strategy::ConfigValue::String("x.lua".into()));
-        let err = err_text(load_strategy(&c));
-        assert!(err.contains("内联 Lua 代码字符串"), "{err}");
-        assert!(err.contains("script_path"), "{err}");
-    }
-
-    #[test]
     fn test_unsupported_type_still_rejected() {
         let err = err_text(load_strategy(&config("nonsense")));
-        assert!(err.contains("unsupported strategy type"));
+        assert!(err.contains("unsupported strategy type") || err.contains("未知策略"), "{err}");
     }
 }

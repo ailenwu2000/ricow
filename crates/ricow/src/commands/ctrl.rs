@@ -4,8 +4,7 @@
 //! - `start/stop/restart`: 由 daemon 托管的唯一受管路径 (状态可查、日志落文件、停机走清理)
 //! - `run`: 前台调试, 进程内自带停机监听 (stdin `stop` / 管道 EOF / Ctrl-C), 不被 daemon 管理
 //!
-//! 023 D14: **终端渠道一行不改** —— 实盘启动仍要求逐字短语(`确认实盘 <名>`)。
-//! 对话渠道用当前语言的口语确认词, 见 [`crate::ai::confirm`]; 两条渠道各自独立, 不互相放宽。
+//! 023 D14: 实盘启动仍要求逐字短语(`确认实盘 <名>`) —— 确认必须在交互终端完成。
 
 use clap::Args;
 use ricow_core::{CoreError, CoreResult};
@@ -74,7 +73,7 @@ pub async fn start(args: StartArgs) -> CoreResult<()> {
     }
     // #028: demo 无实盘三判据, 但**凭据可加载**是硬要求 —— 在 CLI 进程内预检,
     // 缺 [exchange].demo_* 时前台直接失败, 不等子进程秒退后去翻日志才发现。
-    // 配置文件权限提示与 AI 路径同一份 (#015)。
+    // 配置文件权限提示 (#015)。
     if args.demo {
         if let Some(w) =
             crate::commands::config_file::permission_warning(&crate::commands::project_root())
@@ -191,15 +190,12 @@ fn writeln_kill(out: &mut String, line: &str) -> std::fmt::Result {
 
 // ———————— 实盘三判据共享内核 (019 R4) ————————
 //
-// 018 风险确认 / 002 Dry Run 时长门禁 / FR-008 时钟预检 原本在三条实盘路径各写一遍
-// (`ricow start --live` / 前台 `ricow run --live` / 对话内 AI 预检与执行)。三份平行实现
-// 一旦判据顺序、取参默认值或降级行为漂移, 就会出现"某条路径更松"的静默漏洞。
+// 018 风险确认 / 002 Dry Run 时长门禁 / FR-008 时钟预检 原本在两条实盘路径各写一遍
+// (`ricow start --live` / 前台 `ricow run --live`)。平行实现一旦判据顺序、
+// 取参默认值或降级行为漂移, 就会出现"某条路径更松"的静默漏洞。
 // 这里收敛成三个小内核, 全部实盘路径只准从这里取判据。
 
 /// 018 首次实盘风险确认 (共享内核): 已确认 → 放行; 带 `--accept-risk` → 落记录并放行; 否则拒绝。
-///
-/// 对话内路径只能传 `accept_risk = false`(确认必须在交互终端逐字完成, 见 `ai::confirm`),
-/// 因此本内核在对话侧等价于"是否已确认过"。
 ///
 /// 返回刚记录确认时的提示文本(供调用方按自己的输出通道回显)。
 pub(crate) fn risk_gate_shared(accept_risk: bool) -> CoreResult<Option<String>> {
@@ -248,8 +244,8 @@ pub(crate) async fn clock_gate_shared(
 
 /// 实盘共享预检 (019 R4 / T031): 018 首次风险确认 → 002 Dry Run 时长门禁 → FR-008 时钟预检。
 ///
-/// **同一份实现**服务命令行 `ricow start <名> --live` 与对话内 `确认实盘 <名>` ——
-/// 两条路径的门禁顺序、拒绝话术与降级行为不可能走偏。子进程 `run` 的实盘分支仍原样再跑一遍
+/// **同一份实现**服务命令行 `ricow start <名> --live` —— 门禁顺序、拒绝话术与降级行为
+/// 不可能走偏。子进程 `run` 的实盘分支仍原样再跑一遍
 /// (双保险: 父进程是快速失败, 子进程是最后一道), 且跑的是同一批内核函数。
 ///
 /// - `root`: 数据目录 (读 `strategies/<名>.toml` 取市场与时长门禁参数);
@@ -277,30 +273,10 @@ pub(crate) async fn live_preflight(
     Ok(notice)
 }
 
-/// 启动策略**目录审计闸** (056 FR-1): 目录里明知不可运行的 id, 一律在**发起启动请求前**拒绝。
-///
-/// **为什么落在 `start_daemon` 而不是各个调用方**: 它是唯一的公共汇聚点 —— CLI `start`
-/// (`ctrl.rs:88`)、Web 运行端点 (`web/runs/mod.rs:375`)、对话内 5 条 L1 动作
-/// (`ai/session.rs:1234/1295/1348/1403/1436`) 全经过它。闸加在调用方 = 下一条新路径必然漏,
-/// 而"对话里让 AI 启动一个未声明副本"正是 056 立项的起因。
-///
-/// 与回测端(`backtest.rs:1294`)、Web 运行端(`web/runs/mod.rs:296`)共用
-/// [`crate::strategies::catalog::run_block`] 同一份判定, 不新增第二套口径。
-///
-/// **拒绝而非降级**: 被拒时如实回报原因(原文含三个自助改法), 不静默跳过、不替用户改配置。
-pub(crate) fn startup_gate(name: &str) -> CoreResult<()> {
-    match crate::strategies::catalog::run_block(name) {
-        Some(why) => Err(CoreError::InvalidArgument(why)),
-        None => Ok(()),
-    }
-}
-
 /// 启动内核(**不打印**): 走既有 daemon 控制通道, 返回 `(pid, mode)`。
 ///
-/// CLI `ricow start` 与 AI 的 L1 工具共用(019 T031); 实盘三判据见 [`live_preflight`],
-/// 打印留在各自调用方 (CLI stdout / 会话 sink)。
-///
-/// 目录审计闸见 [`startup_gate`] —— 必须在**建连之前**判, 否则会先拉起 daemon 再失败。
+/// 实盘三判据见 [`live_preflight`], 打印留在各自调用方 (CLI stdout)。
+/// (056 的目录审计闸 `startup_gate` 随 070 用户策略目录扫描一并下线: 内置策略恒可运行。)
 pub(crate) async fn start_daemon(
     root: &std::path::Path,
     name: &str,
@@ -308,7 +284,6 @@ pub(crate) async fn start_daemon(
     demo: bool,
     confirmed: bool,
 ) -> CoreResult<(u64, String)> {
-    startup_gate(name)?;
     let client = Client::connect(root).await?;
     let data =
         client.call_ok(Request::Start { name: name.to_string(), live, demo, confirmed }).await?;
@@ -317,7 +292,7 @@ pub(crate) async fn start_daemon(
     Ok((pid, mode))
 }
 
-/// 停机内核(**不打印**): 返回面向用户的说明文本(CLI 打印 / AI 工具返回同一份, FR-016 同口径)。
+/// 停机内核(**不打印**): 返回面向用户的说明文本(CLI 打印用, FR-016 同口径)。
 pub(crate) async fn stop_daemon(
     root: &std::path::Path,
     name: &str,
@@ -379,13 +354,6 @@ fn format_stop_report(report: &StopReport) -> String {
 /// 悄悄下线 / 测试网验证被换掉)。这里先读停机前的运行模式, 原样传回 `start`; 实盘仍会
 /// 重过三判据并**再逐字确认一次** (`start` 内既有逻辑), 拒绝而非静默降级。
 pub async fn restart(args: RestartArgs) -> CoreResult<()> {
-    // 056 FR-3 **先判后停**: 目录审计闸必须在 stop **之前**跑。
-    // restart 的结构是「先 stop 再 start」, 而闸加在 `start_daemon` 内 —— 若不前置,
-    // 被拒的策略会**先被停掉、再拒绝启动**, 变成「实例停掉没起来」, 可能带着未平仓敞口
-    // 静默下线。那比不做门禁更糟: 用户以为它还在原位跑。
-    // 放行路径不重复判(同一进程内已判过), 门禁只在这里与 `start_daemon` 各判一次。
-    startup_gate(&args.name)?;
-
     // 必须在 stop 之前读: 停机后台账/daemon 视图已被覆盖, 无从得知原本的模式。
     let prev_mode = crate::commands::instances::views(&crate::commands::project_root())
         .await
@@ -481,66 +449,6 @@ mod tests {
     fn test_restart_flags_unknown_falls_back_to_dry_run() {
         assert_eq!(restart_flags(None), (false, false), "未运行/无记录 → Dry Run");
         assert_eq!(restart_flags(Some("weird")), (false, false), "无法识别 → Dry Run");
-    }
-
-    // ———————— 056: 启动门禁收口 ————————
-
-    /// 056 FR-5: 闸的四态口径与 `catalog::run_block` 单测(`catalog.rs:681`)一致 ——
-    /// 内置 id 与未知 id **放行**, 只有"未声明清单且与内置逐字相同"的副本被拒。
-    ///
-    /// 这里对内置 id / 未知 id 断言"不因闸被拒"; 副本态由 `catalog` 自己的注入目录单测负责
-    /// (闸不重复实现一遍判定, 只透传)。
-    #[test]
-    fn startup_gate_passes_builtin_and_unknown() {
-        // 内置 id 从公开入口取(`all()` 是 `pub`), 不用私有的 `BUILTIN` 常量。
-        let builtin = crate::strategies::catalog::all()
-            .into_iter()
-            .find(|e| e.source == crate::strategies::catalog::Source::Builtin)
-            .expect("至少有一个内置策略")
-            .manifest
-            .id;
-        assert!(super::startup_gate(&builtin).is_ok(), "内置 id 恒放行");
-        assert!(
-            super::startup_gate("no-such-strategy-056-probe").is_ok(),
-            "未知 id 不由闸判(交由 daemon 按不存在处理)"
-        );
-    }
-
-    /// 056 FR-2: 被拒时**原样透出** `run_block` 的中文原因, 不加前缀不改写 ——
-    /// 那段文案已含三个自助改法, 改写等于让用户拿不到可操作信息。
-    #[test]
-    fn startup_gate_reason_is_verbatim() {
-        let builtin = crate::strategies::catalog::all()
-            .into_iter()
-            .find(|e| e.source == crate::strategies::catalog::Source::Builtin)
-            .expect("至少有一个内置策略")
-            .manifest
-            .id;
-        // 闸不凭空造拒绝理由: 内置恒放行, `run_block` 与闸的结论必须一致。
-        assert_eq!(
-            super::startup_gate(&builtin).is_err(),
-            crate::strategies::catalog::run_block(&builtin).is_some(),
-            "闸的结论必须等于 run_block 的结论(同一份判定, 不改写)"
-        );
-    }
-
-    /// 056 FR-3 回归护栏: `restart` 里闸的调用位置**必须**在 `stop` 之前。
-    ///
-    /// 行为级断言需要真跑 daemon(过重), 这里用源码顺序做静态护栏 ——
-    /// 顺序本身就是这个需求的全部内容, 且真机断言易受环境影响。
-    #[test]
-    fn restart_gates_before_stopping() {
-        let src = include_str!("ctrl.rs");
-        let body = src
-            .split("pub async fn restart(")
-            .nth(1)
-            .expect("restart 函数体")
-            .split("fn restart_flags")
-            .next()
-            .expect("restart 到 restart_flags 之间的源码");
-        let gate = body.find("startup_gate(&args.name)").expect("restart 内必须调闸");
-        let stop = body.find("stop(StopArgs").expect("restart 内必须调 stop");
-        assert!(gate < stop, "闸({gate}) 必须早于 stop({stop}) —— 否则被拒策略会被先停掉");
     }
 
     // ———————— 057-G4: kill switch 报告口径 ————————
