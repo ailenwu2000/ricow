@@ -10,6 +10,7 @@
 pub mod manifest;
 pub mod neutral_grid;
 pub mod registry;
+pub mod shannon_neutral_grid;
 
 pub use manifest::{ManifestParam, ParamType, StrategyManifest};
 pub use registry::{Registry, StrategyDef, find, ids, manifests};

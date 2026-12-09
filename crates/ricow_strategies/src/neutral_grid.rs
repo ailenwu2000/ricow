@@ -33,7 +33,7 @@ use crate::manifest::{ManifestParam, ParamType, StrategyManifest};
 use ricow_strategy::ConfigValue;
 
 /// 报价资产推导 (与 `exec.detect_quote` 同口径): pair 尾部匹配, 兜底 "USDT"。
-fn detect_quote(pair: &str) -> String {
+pub(crate) fn detect_quote(pair: &str) -> String {
     const QUOTES: [&str; 8] = ["USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI", "EUR", "USD"];
     for q in QUOTES {
         if pair.len() > q.len() && pair.ends_with(q) {
@@ -134,8 +134,12 @@ pub struct NeutralGridFutures {
     liq_dist_min_price: f64,
     liq_count: i64,
     liq_pnl: f64,
-    // 停摆可观测性 (距上次成交)
+    // 停摆可观测性 (距上次成交, 单位 = 主时钟 bar)
     stall_bars: i64,
+    /// 主时钟周期秒数 (on_init 按 interval 解析), 停摆计数的对齐基准。
+    interval_secs: i64,
+    /// 上次停摆计数时的主时钟 bar key (实盘行情帧驱动下同 bar 去重、跨 bar 差值补计)。
+    stall_bar_key: Option<i64>,
     last_fill_ts: Option<i64>,
     stall_warned_at: Option<i64>,
     // 观测值
@@ -157,7 +161,7 @@ pub struct NeutralGridFutures {
 
 // ---- ctx 读取助手 (Decimal → f64 快照口径) ----
 
-fn num(ctx: &dyn Context, key: &str, dflt: f64) -> f64 {
+pub(crate) fn num(ctx: &dyn Context, key: &str, dflt: f64) -> f64 {
     // config_f64 缺失/0 → 兜底默认 (String 数值同口径 parse)。
     let v = match ctx.config().params.get(key) {
         Some(ConfigValue::Float(f)) => Some(*f),
@@ -171,11 +175,16 @@ fn num(ctx: &dyn Context, key: &str, dflt: f64) -> f64 {
     }
 }
 
-fn cfg_str<'a>(ctx: &'a dyn Context, key: &str) -> &'a str {
+pub(crate) fn cfg_str<'a>(ctx: &'a dyn Context, key: &str) -> &'a str {
     ctx.config().get_str(key).unwrap_or("")
 }
 
-fn f64_of(d: Option<Decimal>) -> f64 {
+/// 主时钟周期标签 → 秒 (未知/空回退 3600)。
+pub(crate) fn interval_secs(tf: &str) -> i64 {
+    ricow_strategy::tf_ms_of(tf).map_or(3600, |ms| (ms / 1000).max(1))
+}
+
+pub(crate) fn f64_of(d: Option<Decimal>) -> f64 {
     d.and_then(|v| v.to_f64()).unwrap_or(0.0)
 }
 
@@ -439,7 +448,7 @@ impl NeutralGridFutures {
 }
 
 /// 撤单指令 (撤该 pair 全部在途挂单)。
-fn cancel_pending(pair: &str) -> OrderRequest {
+pub(crate) fn cancel_pending(pair: &str) -> OrderRequest {
     OrderRequest {
         client_order_id: String::new(),
         pair: pair.to_string(),
@@ -454,7 +463,7 @@ fn cancel_pending(pair: &str) -> OrderRequest {
 }
 
 /// 普通限价下单 (不带 position_side/reduce_only, one-way 语义: 空仓卖出即开空)。
-fn place_limit(pair: &str, side: OrderSide, price: Decimal, size: Decimal) -> OrderRequest {
+pub(crate) fn place_limit(pair: &str, side: OrderSide, price: Decimal, size: Decimal) -> OrderRequest {
     OrderRequest {
         client_order_id: String::new(),
         pair: pair.to_string(),
@@ -499,6 +508,7 @@ impl Strategy for NeutralGridFutures {
         };
         // 断点续接: 引擎已把上次会话的状态注入 (state_restore)。
         self.state = self.restored.clone();
+        self.interval_secs = interval_secs(&interval);
         self.cash0 = f64_of(ctx.balance(&self.quote_asset));
 
         // 杠杆校验: 1~50 倍, 越界 FATAL 停机。杠杆唯一权威 = 清单 default_leverage;
@@ -783,7 +793,15 @@ impl Strategy for NeutralGridFutures {
         }
 
         // 停摆计数: 距上次成交每过一 bar +1, 成交清零; ≥1 天无成交 WARN (去重)。
-        self.stall_bars += 1;
+        // 实盘 on_tick 由行情帧驱动 (可达每秒一次), 按主时钟周期对齐 bar key 差值补计;
+        // 回测 bar 时间戳天然对齐、逐根到达, 差值恒 1, 行为逐位不变。
+        let bar_key = ts / self.interval_secs.max(1);
+        match self.stall_bar_key {
+            Some(prev) if bar_key > prev => self.stall_bars += bar_key - prev,
+            Some(_) => {}
+            None => self.stall_bars += 1,
+        }
+        self.stall_bar_key = Some(bar_key);
         if let Some(lf) = self.last_fill_ts {
             if ts_ms - lf >= 86_400_000
                 && self.stall_warned_at.is_none_or(|w| ts_ms - w >= 86_400_000)
@@ -938,6 +956,7 @@ impl Strategy for NeutralGridFutures {
         self.fill_count += 1;
         self.ref_price = Some(px);
         self.stall_bars = 0;
+        self.stall_bar_key = None;
         self.last_fill_ts = now_ms;
         self.stall_warned_at = None;
         self.need_rehang = true;
@@ -1240,6 +1259,19 @@ mod tests {
     use super::*;
     use ricow_core::{Balance, Kline};
     use ricow_strategy::BacktestContext;
+
+    /// 主时钟周期 → 秒: 支持集合换算正确, 未知/空回退 3600。
+    #[test]
+    fn test_interval_secs() {
+        assert_eq!(interval_secs("1m"), 60);
+        assert_eq!(interval_secs("5m"), 300);
+        assert_eq!(interval_secs("15m"), 900);
+        assert_eq!(interval_secs("1h"), 3600);
+        assert_eq!(interval_secs("4h"), 14_400);
+        assert_eq!(interval_secs("1d"), 86_400);
+        assert_eq!(interval_secs(""), 3600);
+        assert_eq!(interval_secs("7m"), 3600);
+    }
 
     fn test_config(params: &[(&str, ConfigValue)]) -> StrategyConfig {
         let mut map = HashMap::new();

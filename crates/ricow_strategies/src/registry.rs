@@ -22,6 +22,13 @@ static BUILTIN: &[(&str, StrategyDef)] = &[
             create: crate::neutral_grid::create,
         },
     ),
+    (
+        "shannon_neutral_grid_futures",
+        StrategyDef {
+            manifest: crate::shannon_neutral_grid::manifest,
+            create: crate::shannon_neutral_grid::create,
+        },
+    ),
 ];
 
 /// 按 id 查注册项。
