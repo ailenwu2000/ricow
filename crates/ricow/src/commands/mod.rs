@@ -716,6 +716,73 @@ mod tests {
         assert_eq!(resolve_builtin(config).unwrap().strategy_type, "custom");
     }
 
+    #[test]
+    fn test_format_backtest_report_v2_core_and_stats() {
+        // 规范 v2: 核心结果置顶 + 权益口径恒等式 + 买卖笔数/单笔极值推导 + 区块去重。
+        use ricow_core::{OrderFill, OrderSide};
+        let mk_fill = |side: OrderSide, sz: Decimal, px: Decimal| OrderFill {
+            trade_id: None,
+            exchange_order_id: String::new(),
+            client_order_id: String::new(),
+            pair: "XUSDT".into(),
+            side,
+            fill_price: px,
+            fill_size: sz,
+            fee: Decimal::ZERO,
+            timestamp: chrono::Utc::now(),
+            position_side: None,
+        };
+        let mut report = ricow_strategy::BacktestReport::default();
+        report.total_trades = 3;
+        report.realized_pnl = Decimal::from(100);
+        report.total_fees = Decimal::from(2);
+        report.net_pnl = Decimal::from(98); // 引擎口径: 已实现 − 手续费
+        report.final_equity = Decimal::from(10150);
+        report.funding_net = Some(Decimal::from(50));
+        report.unrealized_pnl = Some(Decimal::from(2));
+        report.total_turnover = Decimal::from(250);
+        report.winning_trades = 3;
+        // 名义: 100 / 50 / 100 → 最小 50 最大 100; 买 2 卖 1。
+        report.fills = vec![
+            mk_fill(OrderSide::Buy, Decimal::from(10), Decimal::from(10)),
+            mk_fill(OrderSide::Buy, Decimal::from(1), Decimal::from(50)),
+            mk_fill(OrderSide::Sell, Decimal::from(5), Decimal::from(20)),
+        ];
+        let text = format_backtest_report(&report, "H", Decimal::from(10000), true, &[]);
+        // 头条 = 权益口径 (期末权益 − 投入), 分解恒等式: 100 + 2 − 2 + 50 = 150。
+        assert!(text.contains("总盈亏 (权益口径): +150.00 (+1.50%)"), "{text}");
+        assert!(
+            text.contains(
+                "= 已实现(落袋) +100.00 + 持仓盈亏(未实现) +2.00 − 手续费 2.00 + 资金费 +50.00"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("净盈亏 (已实现口径): +98.00 (+0.98%)"), "{text}");
+        // 买卖笔数与单笔金额极值由 fills 推导。
+        assert!(text.contains("成交: 3 笔 (买 2 / 卖 1)"), "{text}");
+        assert!(text.contains("单笔金额: 均 83.33 USDT (最小 50.00 / 最大 100.00)"), "{text}");
+        // 去重纪律: 旧「回测概览」区块消失; 资金费不再在合约明细重复出现。
+        assert!(!text.contains("回测概览"), "{text}");
+        assert!(!text.contains("资金费净额: 50"), "{text}");
+    }
+
+    #[test]
+    fn test_format_backtest_report_v2_spot_no_funding_line() {
+        // 现货 (funding None): 分解无资金费项; 未实现由权益残差兜底 (引擎不记现货未实现)。
+        let mut report = ricow_strategy::BacktestReport::default();
+        report.total_trades = 1;
+        report.realized_pnl = Decimal::from(10);
+        report.total_fees = Decimal::from(1);
+        report.net_pnl = Decimal::from(9);
+        report.final_equity = Decimal::from(10020); // 残差 11 = 持仓盈亏(未实现)
+        let text = format_backtest_report(&report, "H", Decimal::from(10000), false, &[]);
+        assert!(text.contains("总盈亏 (权益口径): +20.00 (+0.20%)"), "{text}");
+        assert!(
+            text.contains("= 已实现(落袋) +10.00 + 持仓盈亏(未实现) +11.00 − 手续费 1.00"),
+            "{text}"
+        );
+        assert!(!text.contains("资金费"), "现货分解不应出现资金费: {text}");
+    }
 
 
 }
@@ -743,20 +810,70 @@ pub(crate) fn format_backtest_report(
 ) -> String {
     let mut out = String::new();
     line!(out, "{header}");
-    // 正负号助手 (Decimal 的 Display 不响应 `+` 格式符, 正数需手工补号)。
-    // 概览为"一眼看"区块: 金额统一 2 位小数 (既有区块保持原始精度不动)。
+    // 正负号助手 (Decimal 的 Display 不响应 `+` 格式符, 正数需手工补号)。金额统一 2 位小数。
+    // money: 先 round_dp 再格式化 —— rust_decimal 的 `{:.2}` 是**截断**不是四舍五入,
+    // 且 round_dp 不补尾零, 必须二次格式化才能稳定显示两位小数。
+    let money = |d: Decimal| format!("{:.2}", d.round_dp(2));
     let signed = |d: Decimal| {
         let r = d.round_dp(2);
         if r >= Decimal::ZERO {
-            format!("+{r}")
+            format!("+{r:.2}")
         } else {
-            format!("{r}")
+            format!("{r:.2}")
         }
     };
-    // ---- 回测概览 (规范 v1 A1-A7): 置于报告最前, 用户核心诉求一眼可见 ----
-    // 纯展示区块, 不改变任何既有指标口径 (自审 6: 数值回归必须逐位不变)。
+    // ---- 核心结果 (规范 v2): 总盈亏分解置顶, 区间/标的/持仓/基准各一行; 其余明细后置 ----
+    // 纯展示区块, 不改变任何既有指标口径。区块间零重复: 同一指标只在归属区块出现一次。
+    // 口径说明: 引擎 net_pnl = 已实现 − 手续费 (不含未实现/资金费, 071 口径)。
+    // 头条用**权益口径**总盈亏 (期末权益 − 投入), 分解恒等式精确成立:
+    //   总盈亏 = 已实现 + 持仓盈亏(未实现) − 手续费 + 资金费。
+    // 持仓盈亏优先取引擎 unrealized_pnl, 残差兜底 (现货引擎不单独记未实现)。
+    let net_pct = if initial_cash != Decimal::ZERO {
+        (report.net_pnl / initial_cash * Decimal::from(100)).to_f64().unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let fees = money(report.total_fees);
+    let equity_abs = report.final_equity - initial_cash;
+    let funding = report.funding_net.unwrap_or(Decimal::ZERO);
+    let unreal = report.unrealized_pnl.unwrap_or(equity_abs - report.net_pnl - funding);
+    let eq_pct = if initial_cash != Decimal::ZERO {
+        (equity_abs / initial_cash * Decimal::from(100)).to_f64().unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    line!(out, "  --- 核心结果 ---");
+    line!(out, "  总盈亏 (权益口径): {} ({:+.2}%)", signed(equity_abs), eq_pct);
+    if report.funding_net.is_some() {
+        line!(
+            out,
+            "    = 已实现(落袋) {} + 持仓盈亏(未实现) {} − 手续费 {fees} + 资金费 {}",
+            signed(report.realized_pnl),
+            signed(unreal),
+            signed(funding)
+        );
+    } else {
+        line!(
+            out,
+            "    = 已实现(落袋) {} + 持仓盈亏(未实现) {} − 手续费 {fees}",
+            signed(report.realized_pnl),
+            signed(unreal)
+        );
+    }
+    line!(
+        out,
+        "  净盈亏 (已实现口径): {} ({:+.2}%) = 已实现 − 手续费",
+        signed(report.net_pnl),
+        net_pct
+    );
+    line!(
+        out,
+        "  投入 → 期末权益: {} → {} USDT ({:+.2}%)",
+        initial_cash,
+        money(report.final_equity),
+        report.equity_change_pct
+    );
     if let (Some(st), Some(et)) = (report.start_time, report.end_time) {
-        line!(out, "  --- 回测概览 ---");
         // 天数 = 时长/24h 四舍五入 (179 天差 1 分钟不应显示 178)。
         let days = ((et - st).num_hours() as f64 / 24.0).round() as i64;
         // 周期由 区间/根数 推导 (报告结构不带 interval 元数据, 仅展示用途);
@@ -789,41 +906,51 @@ pub(crate) fn format_backtest_report(
             report.total_bars
         );
     }
-    line!(out, "  投入资金: {initial_cash} USDT");
-    match report.first_entry {
-        Some((t, side, sz, px)) => line!(
+    // 标的价格 + 首次成交一行 (A3/A4)。
+    match (report.first_open_price, report.first_entry) {
+        (Some(fp), Some((t, side, sz, px))) => line!(
+            out,
+            "  标的: {} → {} ({:+.2}%) | 首次成交: {} {} {} @ {} (≈{} USDT)",
+            fp.normalize(),
+            report.final_price.normalize(),
+            report.price_change_pct,
+            t.format("%Y-%m-%d %H:%M"),
+            if side == ricow_core::OrderSide::Buy { "买" } else { "卖" },
+            sz.round_dp(8),
+            px.round_dp(8),
+            money(sz * px)
+        ),
+        (Some(fp), None) => line!(
+            out,
+            "  标的: {} → {} ({:+.2}%) | 首次成交: 无 (窗口内未成交)",
+            fp.normalize(),
+            report.final_price.normalize(),
+            report.price_change_pct
+        ),
+        (None, Some((t, side, sz, px))) => line!(
             out,
             "  首次成交: {} {} {} @ {} (≈{} USDT)",
             t.format("%Y-%m-%d %H:%M"),
             if side == ricow_core::OrderSide::Buy { "买" } else { "卖" },
             sz.round_dp(8),
-            px,
-            (sz * px).round_dp(2)
+            px.round_dp(8),
+            money(sz * px)
         ),
-        None => line!(out, "  首次成交: 无 (窗口内未成交)"),
-    }
-    if let Some(fp) = report.first_open_price {
-        line!(
-            out,
-            "  标的价格: {} → {} ({:+.2}%)",
-            fp,
-            report.final_price,
-            report.price_change_pct
-        );
+        (None, None) => {}
     }
     // 期末持仓 (A5): 有仓给方向/均价/市值/浮动盈亏; 无仓必须说明原因 (规范禁止事项)。
     if report.final_pos_size != Decimal::ZERO {
         match (&report.final_pos_dir, report.final_pos_avg_price) {
             (Some(dir), Some(avg)) => {
                 let dir_cn = if dir == "long" { "多头" } else { "空头" };
-                let mv = (report.final_pos_size * report.final_price).round_dp(2);
+                let mv = money(report.final_pos_size * report.final_price);
                 match report.unrealized_pnl {
                     Some(u) => line!(
                         out,
                         "  期末持仓: {} {} @ 均价 {} (市值 {}, 浮动盈亏 {})",
                         dir_cn,
-                        report.final_pos_size,
-                        avg,
+                        report.final_pos_size.round_dp(8),
+                        avg.round_dp(8),
                         mv,
                         signed(u)
                     ),
@@ -831,17 +958,33 @@ pub(crate) fn format_backtest_report(
                         out,
                         "  期末持仓: {} {} @ 均价 {} (市值 {})",
                         dir_cn,
-                        report.final_pos_size,
-                        avg,
+                        report.final_pos_size.round_dp(8),
+                        avg.round_dp(8),
                         mv
                     ),
                 }
             }
+            _ if !is_futures => match report.coin_change_pct {
+                Some(p) => line!(
+                    out,
+                    "  期末持仓: {} → {} (市值 {}, 较建仓后 {:+.2}%)",
+                    report.base_coin_size.round_dp(8),
+                    report.final_pos_size.round_dp(8),
+                    money(report.final_pos_size * report.final_price),
+                    p
+                ),
+                None => line!(
+                    out,
+                    "  期末持仓: 0 → {} (市值 {}; 期初无仓, 无基准%)",
+                    report.final_pos_size.round_dp(8),
+                    money(report.final_pos_size * report.final_price)
+                ),
+            },
             _ => line!(
                 out,
                 "  期末持仓: {} (市值 {})",
-                report.final_pos_size,
-                (report.final_pos_size * report.final_price).round_dp(2)
+                report.final_pos_size.round_dp(8),
+                money(report.final_pos_size * report.final_price)
             ),
         }
     } else if let Some(cp) = report.close_pnl_realized {
@@ -851,48 +994,17 @@ pub(crate) fn format_backtest_report(
     } else {
         line!(out, "  期末持仓: 无 (自然平完)");
     }
-    // 净盈亏分解 (A6): 百分比必须带绝对值 (规范禁止事项), 资金费单列注明已含权益。
-    let net_pct = if initial_cash != Decimal::ZERO {
-        (report.net_pnl / initial_cash * Decimal::from(100)).to_f64().unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let fees = report.total_fees.round_dp(2);
-    match (report.unrealized_pnl, report.funding_net) {
-        (Some(u), Some(f)) => line!(
-            out,
-            "  净盈亏: {} ({:+.2}%) = 已实现 {} + 未实现 {} − 手续费 {fees} (资金费 {} 已含权益)",
-            signed(report.net_pnl),
-            net_pct,
-            signed(report.realized_pnl),
-            signed(u),
-            signed(f)
-        ),
-        (Some(u), None) => line!(
-            out,
-            "  净盈亏: {} ({:+.2}%) = 已实现 {} + 未实现 {} − 手续费 {fees}",
-            signed(report.net_pnl),
-            net_pct,
-            signed(report.realized_pnl),
-            signed(u)
-        ),
-        (None, Some(f)) => line!(
-            out,
-            "  净盈亏: {} ({:+.2}%) = 已实现 {} − 手续费 {fees} (资金费 {} 已含权益)",
-            signed(report.net_pnl),
-            net_pct,
-            signed(report.realized_pnl),
-            signed(f)
-        ),
-        (None, None) => line!(
-            out,
-            "  净盈亏: {} ({:+.2}%) = 已实现 {} − 手续费 {fees}",
-            signed(report.net_pnl),
-            net_pct,
-            signed(report.realized_pnl)
-        ),
+    if report.close_at_end_applied {
+        line!(out, "  [期末强制平仓: 已按期末价平掉全部方向仓 (--close-at-end)]");
     }
-    // 基准对照一行 (A7); 底部「基准对照」区块保留不动 (自建仓口径等细节看那里)。
+    line!(
+        out,
+        "  期末现金: {} USDT (建仓后 {} → 期末, {:+.2}%)",
+        money(report.final_cash),
+        money(report.base_cash),
+        report.cash_change_pct
+    );
+    // 基准对照一行 (A7); 底部「基准对照」区块保留 (自建仓口径等细节看那里)。
     if let Some(ret) = report.benchmark_return_pct {
         let dd = report
             .benchmark_max_drawdown
@@ -905,155 +1017,157 @@ pub(crate) fn format_backtest_report(
             None => line!(out, "  基准对照: 满仓持有 {ret:+.2}% (最大回撤 {dd})"),
         }
     }
-    // 测试参数区块 (032+ 可观测性): 生效配置全量通用 dump。
-    // 架构铁律: 只搬运 key-value, 不点名任何策略参数。
-    if !test_params.is_empty() {
-        line!(out, "  --- 测试参数 (生效配置全量) ---");
-        let mut tp = test_params.to_vec();
-        tp.sort();
-        for (k, v) in &tp {
-            line!(out, "  {k} = {v}");
+    // ---- 交易统计 (规范 v2 B 区): 笔数/盈亏笔数/单笔极值/单笔金额, 一块讲完 ----
+    line!(out, "  --- 交易统计 ---");
+    // 买/卖笔数与单笔名义极值由 fills 推导 (fills 保留上限截断时如实标注)。
+    let mut buy_cnt = 0u64;
+    let mut sell_cnt = 0u64;
+    let mut min_notional: Option<Decimal> = None;
+    let mut max_notional: Option<Decimal> = None;
+    for f in &report.fills {
+        if f.side == ricow_core::OrderSide::Buy {
+            buy_cnt += 1;
+        } else {
+            sell_cnt += 1;
         }
+        let n = (f.fill_size * f.fill_price).round_dp(2);
+        min_notional = Some(min_notional.map_or(n, |m| m.min(n)));
+        max_notional = Some(max_notional.map_or(n, |m| m.max(n)));
     }
-    line!(out, "  K 线数: {}", report.total_bars);
-    line!(out, "  成交笔数: {}", report.total_trades);
+    let fills_note = if (report.fills.len() as u64) < report.total_trades {
+        format!("; 买卖/极值按最近 {} 笔 fills 统计, 已被保留上限截断", report.fills.len())
+    } else {
+        String::new()
+    };
     // 038 P1-A: 限价成交假设的暴露面。撮合模型是"bar 内价格**触及**限价即按限价 100% 全成" ——
-    // 忽略排队位置, 对网格类策略会**系统性高估**成交率与收益。这里把限价成交笔数与穿透深度
-    // 摆出来, 让用户看得见假设; 收紧手段 = 加 `limit_fill_penetration_bps`。
+    // 忽略排队位置, 对网格类策略会**系统性高估**成交率与收益; 收紧手段 = `limit_fill_penetration_bps`。
     let limit_fills = report.limit_fills;
     let filled_total = limit_fills + report.market_fills;
     let limit_share =
         if filled_total == 0 { 0.0 } else { limit_fills as f64 / filled_total as f64 * 100.0 };
+    line!(
+        out,
+        "  成交: {} 笔 (买 {} / 卖 {}{}) | 限价 {} ({:.1}%) / 市价 {} | 拒单 {}",
+        report.total_trades,
+        buy_cnt,
+        sell_cnt,
+        fills_note,
+        limit_fills,
+        limit_share,
+        report.market_fills,
+        report.rejected_count
+    );
+    line!(
+        out,
+        "  盈利/亏损: {} / {} (胜率 {:.2}%) | 盈亏比 {} | 平均盈利/亏损: {}",
+        report.winning_trades,
+        report.losing_trades,
+        report.win_rate * 100.0,
+        fmt_opt(report.profit_factor, 2),
+        match (report.avg_win, report.avg_loss) {
+            (Some(w), Some(l)) => format!("{w:.2} / {l:.2} USDT"),
+            _ => "n/a".into(),
+        }
+    );
+    match (report.best_trade, report.worst_trade) {
+        (Some(b), Some(w)) => line!(out, "  单笔盈亏: 最佳 {} / 最差 {} USDT", signed(b), signed(w)),
+        _ => line!(out, "  单笔盈亏: 最佳/最差 n/a"),
+    }
+    if report.total_trades > 0 {
+        let avg = money(report.total_turnover / Decimal::from(report.total_trades));
+        match (min_notional, max_notional) {
+            (Some(mn), Some(mx)) => line!(
+                out,
+                "  单笔金额: 均 {} USDT (最小 {} / 最大 {}) | 总成交额 {} (单边累计)",
+                avg,
+                money(mn),
+                money(mx),
+                money(report.total_turnover)
+            ),
+            _ => line!(
+                out,
+                "  单笔金额: 均 {} USDT | 总成交额 {} (单边累计)",
+                avg,
+                money(report.total_turnover)
+            ),
+        }
+    }
+    line!(
+        out,
+        "  手续费: {} USDT (占成交额 {:.4}%)",
+        fees,
+        report.fee_ratio * Decimal::from(100)
+    );
     let pen_note = if report.limit_fill_penetration_bps == 0 {
-        "穿透 0 bps = 触及即成交, 属乐观假设(未计排队位置)"
+        "触及即成交, 属乐观假设(未计排队位置)"
     } else {
         "已要求穿透限价, 较接近真实排队"
     };
     line!(
         out,
-        "  限价单成交: {limit_fills} 笔 (占全部成交 {limit_share:.1}%; 穿透 {} bps — {pen_note})",
+        "  限价撮合假设: 穿透 {} bps — {pen_note}",
         report.limit_fill_penetration_bps
     );
-    line!(out, "  已实现盈亏: {}", report.realized_pnl);
-    line!(out, "  手续费: {}", report.total_fees);
-    line!(out, "  手续费占比: {:.4}%", report.fee_ratio * Decimal::from(100));
-    line!(out, "  最大回撤: {:.2}%", report.max_drawdown * Decimal::from(100));
-    line!(out, "  净盈亏: {}", report.net_pnl);
-    line!(out, "  胜率: {:.2}%", report.win_rate * 100.0);
-    line!(out, "  拒单次数: {} (资金不足/无仓可平; Bug A 修复后如实显示)", report.rejected_count);
+    // ---- 风险指标 ----
+    line!(out, "  --- 风险指标 (rf = {:.2}%/年) ---", report.risk_free_rate);
+    line!(
+        out,
+        "  最大回撤 {:.2}% | 年化 {} | 波动 {} | 夏普 {} | 索提诺 {} | Calmar {}",
+        report.max_drawdown * Decimal::from(100),
+        fmt_opt(report.annual_return.map(|v| v * 100.0), 2),
+        fmt_opt(report.annual_volatility.map(|v| v * 100.0), 2),
+        fmt_opt(report.sharpe, 2),
+        fmt_opt(report.sortino, 2),
+        fmt_opt(report.calmar, 2)
+    );
+    // ---- 合约明细 (032+ 可观测性: 资金费/强平/敞口/分侧) ----
     if is_futures {
-        match report.funding_net {
-            Some(n) => line!(out, "  资金费净额: {n} (正值 = 空头净收; 多头净付为负)"),
-            None => line!(out, "  资金费净额: 0 (未触发 8h 结算)"),
+        line!(out, "  --- 合约明细 ---");
+        // 资金费净额已在「核心结果」分解行列出 (去重纪律); 仅未触发结算时在此补注。
+        if report.funding_net.is_none() {
+            line!(out, "  资金费净额: 0 (未触发 8h 结算)");
         }
         line!(out, "  强平次数: {}", report.liquidation_count.unwrap_or(0));
+        // 合约: 持仓币数无意义 (K8), 以名义敞口替代。
+        match report.final_notional {
+            Some(n) => line!(
+                out,
+                "  期末名义敞口: {} USDT ({:+.2}% vs 建仓后)",
+                money(n),
+                report.nominal_exposure_pct.unwrap_or(0.0)
+            ),
+            None => line!(out, "  期末名义敞口: 0 (期末无持仓)"),
+        }
+        if let Some(mn) = report.max_notional {
+            line!(out, "  峰值名义敞口: {} USDT", money(mn));
+        }
         // 013 FR-006: hedge 按侧明细 (与交易所账单对照 —— 真实清算只影响单侧)
         if let Some(h) = &report.hedge_sides {
             line!(
                 out,
                 "  按侧明细 (hedge): LONG 强平 {} 次 / 钱包 {} ; SHORT 强平 {} 次 / 钱包 {}",
                 h.liquidation_count_long,
-                h.wallet_long,
+                money(h.wallet_long),
                 h.liquidation_count_short,
-                h.wallet_short
+                money(h.wallet_short)
             );
         }
-    }
-    line!(out, "  --- 风险/收益指标 (无风险利率 rf = {:.2}%/年) ---", report.risk_free_rate);
-    line!(out, "  年化收益率 (几何): {}", fmt_opt(report.annual_return.map(|v| v * 100.0), 2));
-    line!(out, "  年化波动率: {}", fmt_opt(report.annual_volatility.map(|v| v * 100.0), 2));
-    line!(out, "  夏普比率: {}", fmt_opt(report.sharpe, 2));
-    line!(out, "  索提诺比率: {}", fmt_opt(report.sortino, 2));
-    line!(out, "  Calmar 比率: {}", fmt_opt(report.calmar, 2));
-    line!(out, "  盈亏比: {}", fmt_opt(report.profit_factor, 2));
-    match (report.avg_win, report.avg_loss) {
-        (Some(w), Some(l)) => line!(out, "  平均盈利/亏损: {w:.2} / {l:.2} USDT"),
-        _ => line!(out, "  平均盈利/亏损: n/a"),
-    }
-    // ---- 成交统计 (规范 v1 B 区): 盈亏笔数/单笔极值/成交额, 全由现有 pnl tracker 推导 ----
-    line!(out, "  --- 成交统计 ---");
-    line!(out, "  盈利/亏损笔数: {} / {}", report.winning_trades, report.losing_trades);
-    match (report.best_trade, report.worst_trade) {
-        (Some(b), Some(w)) => line!(out, "  最佳/最差单笔: {} / {}", signed(b), signed(w)),
-        _ => line!(out, "  最佳/最差单笔: n/a"),
-    }
-    line!(out, "  总成交额: {} USDT (单边累计)", report.total_turnover.round_dp(2));
-    if report.total_trades > 0 {
-        line!(
-            out,
-            "  单笔均名义: {} USDT",
-            (report.total_turnover / Decimal::from(report.total_trades)).round_dp(2)
-        );
-    }
-    line!(out, "  --- 资产变化 (基准: 初始余额 {initial_cash} USDT) ---");
-    line!(out, "  标的涨跌: {:+.2}% (首根open → {})", report.price_change_pct, report.final_price);
-    // 收益分解 (032+ 可观测性): 净盈亏 = 交易收益(已实现) + 持仓盈亏(未实现)。
-    // --close-at-end 已期末强平 → 持仓盈亏 = 0, 净盈亏全部来自交易。
-    if let Some(u) = report.unrealized_pnl {
-        line!(out, "  交易收益 (已实现): {} / 持仓盈亏 (期末未实现): {}", report.net_pnl, u);
-    }
-    if is_futures {
-        // 合约: 持仓币数无意义 (K8), 以名义敞口替代。
-        match report.final_notional {
-            Some(n) => line!(
-                out,
-                "  名义敞口: {n} USDT ({:+.2}% vs 建仓后)",
-                report.nominal_exposure_pct.unwrap_or(0.0)
-            ),
-            None => line!(out, "  名义敞口: 0 (期末无持仓)"),
-        }
-    } else {
-        match report.coin_change_pct {
-            Some(p) => line!(
-                out,
-                "  持仓币数: {} → {} ({:+.2}%)",
-                report.base_coin_size,
-                report.final_pos_size,
-                p
-            ),
-            None => line!(out, "  持仓币数: 0 → {} (期初无仓, 无基准%)", report.final_pos_size),
-        }
-    }
-    line!(
-        out,
-        "  现金 USDT: 建仓后 {:.2} → {:.2} ({:+.2}%)  [期初投入 {initial_cash}]",
-        report.base_cash,
-        report.final_cash,
-        report.cash_change_pct
-    );
-    if is_futures {
-        line!(
-            out,
-            "  总权益 (现金+逐仓钱包+未实现): {} USDT ({:+.2}%)",
-            report.final_equity,
-            report.equity_change_pct
-        );
-    } else {
-        line!(
-            out,
-            "  总价值 (币+现金): {} USDT ({:+.2}%, 含未实现盈亏)",
-            report.final_equity,
-            report.equity_change_pct
-        );
-    }
-    // ---- 可观测性增强 (032+): 分侧盈亏 / 分侧成交笔数 / 峰值名义敞口 ----
-    match (report.realized_long, report.realized_short) {
-        (Some(l), Some(s)) => {
-            line!(out, "  --- 分侧统计 (hedge) ---");
-            line!(out, "  已实现盈亏: 多头侧 {l} / 空头侧 {s}");
-            if let Some((lc, sc, nc)) = report.fills_side_counts {
-                line!(out, "  成交笔数: 多头侧 {lc} / 空头侧 {sc} / 无侧 {nc}");
+        match (report.realized_long, report.realized_short) {
+            (Some(l), Some(s)) => {
+                line!(
+                    out,
+                    "  已实现分侧: 多头侧 {} / 空头侧 {}",
+                    money(l),
+                    money(s)
+                );
+                if let Some((lc, sc, nc)) = report.fills_side_counts {
+                    line!(out, "  成交分侧: 多头侧 {lc} / 空头侧 {sc} / 无侧 {nc}");
+                }
             }
+            (Some(l), None) => line!(out, "  已实现盈亏 (多头侧): {}", money(l)),
+            (None, Some(s)) => line!(out, "  已实现盈亏 (空头侧): {}", money(s)),
+            (None, None) => {}
         }
-        (Some(l), None) => line!(out, "  已实现盈亏 (多头侧): {l}"),
-        (None, Some(s)) => line!(out, "  已实现盈亏 (空头侧): {s}"),
-        (None, None) => {}
-    }
-    if let Some(mn) = report.max_notional {
-        line!(out, "  峰值名义敞口: {mn} USDT");
-    }
-    if report.close_at_end_applied {
-        line!(out, "  [期末强制平仓: 已按期末价平掉全部方向仓 (--close-at-end)]");
     }
     // ---- 策略统计 (032+ state_snapshot 透传; 引擎不解释键名) ----
     if !report.strategy_stats.is_empty() {
@@ -1064,10 +1178,24 @@ pub(crate) fn format_backtest_report(
             line!(out, "  {k} = {v}");
         }
     }
+    // 测试参数区块 (032+ 可观测性): 生效配置全量通用 dump, 沉底。
+    // 架构铁律: 只搬运 key-value, 不点名任何策略参数。
+    if !test_params.is_empty() {
+        line!(out, "  --- 测试参数 (生效配置全量) ---");
+        let mut tp = test_params.to_vec();
+        tp.sort();
+        for (k, v) in &tp {
+            line!(out, "  {k} = {v}");
+        }
+    }
     // ---- 023 T8: 基准对照 (以首次成交价、同时点、同本金起算) ----
     match (report.benchmark_entry_price, report.benchmark_return_pct) {
         (Some(px), Some(ret)) => {
-            line!(out, "  --- 基准对照 (从首次成交价 {px} 起算) ---");
+            line!(
+                out,
+                "  --- 基准对照 (从首次成交价 {} 起算) ---",
+                px.round_dp(8)
+            );
             match report.strategy_return_since_entry_pct {
                 Some(s) => line!(out, "  策略 (自建仓起算): {:+.2}%", s),
                 None => line!(out, "  策略 (自建仓起算): n/a"),
