@@ -83,7 +83,7 @@ restart_policy = "none"  # "none" | "on-failure" (max_retries / backoff_secs)
 
 | Mode | Command | Capital | Prerequisites |
 |---|---|---|---|
-| Backtest | `ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --cash 10000 --param start_price=84.35` | none | zero config |
+| Backtest | `ricow backtest --strategy shannon_one_way_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --cash 10000 --param start_price=84.35` | none | zero config |
 | Dry Run (local virtual matching) | `ricow start <name>` | none | zero config |
 | demo (Binance testnet, **real orders**) | `ricow start <name> --demo` | simulated | `[exchange].demo_*` |
 | Live (mainnet, **real money**) | instance TOML declares `live_enabled = true` + `ricow start <name> --live --accept-risk` | real | `[exchange].binance_*` + first-use risk acknowledgement + Dry Run duration gate |
@@ -96,9 +96,10 @@ Common backtest flags: `--days` (default 90) / `--interval` (default 1h) / `--ca
 
 ### 4. Strategies
 
-Strategies are **native Rust**, compiled into the binary — there is no script layer. The built-in registry (`crates/ricow_strategies`) currently ships one strategy:
+Strategies are **native Rust**, compiled into the binary — there is no script layer. The built-in registry (`crates/ricow_strategies`) currently ships two strategies:
 
-- `shannon_neutral_grid_futures` — USDT-M futures one-way-position neutral Shannon grid (no position at start; the virtual ledger is 1:1 balanced from `start_price`, real net position swings around 0; two-sided grid orders around the balance price; a direction flag exponentially widens the trend-side spacing; cross-margin liquidation model).
+- `neutral_grid_futures` — Binance-style fixed-amount neutral futures grid (starts flat, ATR-spaced two-sided orders around the mid price, re-anchor on every fill, exposure cap freezes the trend side).
+- `shannon_one_way_grid_futures` — USDT-M futures one-way-position Shannon grid with three modes: neutral (no starter build, net position swings around 0), long (market-buy a starter position below `build_price`, never opens a short — closes out and ends normally when the long is exhausted) and short (mirror image); the virtual ledger keeps exact 1:1 value balance (`invest_amount` = leverage-included notional), each fill becomes the new balance price and both sides re-hang, a direction flag exponentially widens the trend-side spacing; cross-margin liquidation model. Positioning: long-horizon, low-risk, steady positive carry (leverage capped at 5x).
 
 Each strategy carries a machine-readable **manifest** (display name, bilingual description, grouped parameter schema), which drives `ricow backtest --help`, the exported `params.json`, and any future UI. To run a built-in strategy directly (no instance file needed): `ricow run <strategy-id> --pair <pair> [--param k=v …]`. For daemon-managed instances (`start`/`stop`/`restart`), write an instance TOML at `$RICOW_ROOT/strategies/<name>.toml` (`[strategy]` + `[strategy.params]`; the full config contract is [specs/strategy-api.md](specs/strategy-api.md)). Writing your own strategy means implementing the `Strategy` trait in Rust and registering it — the library API is the single interface contract for strategy authors **and** UI developers (the Web UI was retired in 070; a front end is meant to be built against the same crates).
 

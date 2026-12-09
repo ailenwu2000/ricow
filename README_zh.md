@@ -85,7 +85,7 @@ restart_policy = "none"  # "none" | "on-failure"(可配 max_retries / backoff_se
 
 | 档位 | 命令 | 资金 | 前置 |
 |---|---|---|---|
-| 回测 | `ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --cash 10000 --param start_price=84.35` | 无 | 零配置 |
+| 回测 | `ricow backtest --strategy shannon_one_way_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --cash 10000 --param start_price=84.35` | 无 | 零配置 |
 | Dry Run(本地虚拟撮合) | `ricow start <名字>` | 无 | 零配置 |
 | demo(币安测试网**真实下单**) | `ricow start <名字> --demo` | 模拟资金 | `[exchange].demo_*` |
 | 实盘(主网真实资金) | 实例 TOML 声明 `live_enabled = true` + `ricow start <名字> --live --accept-risk` | 真实 | `[exchange].binance_*` + 首次风险确认 + Dry Run 时长门禁 |
@@ -98,9 +98,10 @@ demo 与实盘都真实调用交易所接口, 差别只在域名(`demo-api`/`dem
 
 ### 4. 策略
 
-策略是 **Rust 原生代码**, 编译期嵌入二进制, 没有脚本层。内置注册表(`crates/ricow_strategies`)当前提供 1 个策略:
+策略是 **Rust 原生代码**, 编译期嵌入二进制, 没有脚本层。内置注册表(`crates/ricow_strategies`)当前提供 2 个策略:
 
-- `shannon_neutral_grid_futures` —— USDT-M 合约单向持仓中性香农网格: 启动不建仓, 虚拟账本自 `start_price` 起 1:1 平衡(总资金 = 投入 × 杠杆, 虚拟仓位 = 总资金一半), 真实净仓围绕 0 双向摆动; 平衡价 − 买间距 / + 卖间距挂双向网格单; 方向 flag 驱动趋势侧间距指数放大; 全仓清算模型。
+- `neutral_grid_futures` —— 币安式合约中性网格: 不建仓启动, 中间价上下按 ATR 间距挂固定金额限价单, 成交即改锚全撤重挂; 净名义敞口达投资额上限冻结趋势侧。
+- `shannon_one_way_grid_futures` —— USDT-M 合约香农单向持仓策略, 三模式: neutral 中性(启动不建仓, 真实净仓围绕 0 双向摆动)/ long 做多(下穿建仓价市价建多仓, 永不建空仓, 仓位耗尽市价清仓正常结束)/ short 做空(镜像); 虚拟账本 1:1 价值平衡(invest_amount 为含杠杆名义总资金), 成交即新平衡价全撤重挂; 方向 flag 驱动趋势侧间距指数放大; 全仓清算模型。定位: 长期运行、低风险、保持正向收益(杠杆上限 5x)。
 
 每个策略带机器可读的**清单 manifest**(中英文名/说明 + 分组参数 schema), 驱动 `ricow backtest --help`、导出的 `params.json` 与将来的界面。免实例文件直跑内置策略: `ricow run <策略id> --pair <交易对> [--param k=v …]`。要交给 daemon 托管(`start`/`stop`/`restart`), 就在 `$RICOW_ROOT/strategies/<名字>.toml` 手写一份实例配置(`[strategy]` + `[strategy.params]`, 完整配置契约见 [specs/strategy-api.md](specs/strategy-api.md))。写自己的策略 = 用 Rust 实现 `Strategy` trait 并注册 —— 库 API 是策略开发者**与界面开发者**的唯一接口依据(070 起不再内置 Web UI 与 AI 助手, 界面另行开发)。
 

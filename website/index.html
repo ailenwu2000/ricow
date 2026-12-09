@@ -56,7 +56,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
   <table>
     <thead><tr><th>Mode</th><th>Command</th><th>Capital</th><th>Prerequisites</th></tr></thead>
     <tbody>
-      <tr><td>Backtest</td><td><code>ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --param start_price=84.35</code></td><td>none</td><td>zero config</td></tr>
+      <tr><td>Backtest</td><td><code>ricow backtest --strategy shannon_one_way_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --param start_price=84.35</code></td><td>none</td><td>zero config</td></tr>
       <tr><td>Dry Run (local virtual matching)</td><td><code>ricow start &lt;name&gt;</code></td><td>none</td><td>zero config</td></tr>
       <tr><td>demo (Binance testnet, real orders)</td><td><code>ricow start &lt;name&gt; --demo</code></td><td>simulated</td><td><code>[exchange].demo_*</code></td></tr>
       <tr><td>Live (mainnet, real money)</td><td><code>live_enabled = true</code> + <code>ricow start &lt;name&gt; --live --accept-risk</code></td><td>real</td><td><code>[exchange].binance_*</code> + first-use risk acknowledgement + Dry Run duration gate</td></tr>
@@ -68,9 +68,9 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
 <section>
   <h2>Strategies</h2>
   <p>Strategies are Rust types implementing the <code>Strategy</code> trait, registered in the built-in <code>ricow_strategies</code> crate and compiled into the binary. Run one directly, or hand-write an instance TOML for the daemon:</p>
-<pre><code>ricow run shannon_neutral_grid_futures --pair SOLUSDT --param start_price=84.35   # direct run (Dry Run)
+<pre><code>ricow run shannon_one_way_grid_futures --pair SOLUSDT --param start_price=84.35   # direct run (Dry Run)
 ricow start &lt;name&gt;    # daemon-managed instance ($RICOW_ROOT/strategies/&lt;name&gt;.toml)</code></pre>
-  <p class="note">Built-in: <code>shannon_neutral_grid_futures</code> (USDT-M futures neutral Shannon grid — virtual 1:1 ledger, two-sided spacing grid, direction-flag spacing widening, cross-margin liquidation model).
+  <p class="note">Built-in: <code>neutral_grid_futures</code> (Binance-style neutral futures grid), <code>shannon_one_way_grid_futures</code> (Shannon one-way-position grid — three modes neutral/long/short, virtual 1:1 ledger, direction-flag spacing widening, cross-margin model; built for long-horizon low-risk steady carry).
   The library API is the single contract for strategy authors and UI developers: <a href="https://github.com/ailenwu2000/ricow/blob/main/specs/strategy-api.md">specs/strategy-api.md</a>.</p>
 </section>
 

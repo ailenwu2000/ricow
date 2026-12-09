@@ -23,10 +23,10 @@ static BUILTIN: &[(&str, StrategyDef)] = &[
         },
     ),
     (
-        "shannon_neutral_grid_futures",
+        "shannon_one_way_grid_futures",
         StrategyDef {
-            manifest: crate::shannon_neutral_grid::manifest,
-            create: crate::shannon_neutral_grid::create,
+            manifest: crate::shannon_one_way_grid::manifest,
+            create: crate::shannon_one_way_grid::create,
         },
     ),
 ];

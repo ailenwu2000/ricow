@@ -56,7 +56,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
   <table>
     <thead><tr><th>档位</th><th>命令</th><th>资金</th><th>前置</th></tr></thead>
     <tbody>
-      <tr><td>回测</td><td><code>ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --param start_price=84.35</code></td><td>无</td><td>零配置</td></tr>
+      <tr><td>回测</td><td><code>ricow backtest --strategy shannon_one_way_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --param start_price=84.35</code></td><td>无</td><td>零配置</td></tr>
       <tr><td>Dry Run(本地虚拟撮合)</td><td><code>ricow start &lt;名字&gt;</code></td><td>无</td><td>零配置</td></tr>
       <tr><td>demo(币安测试网真实下单)</td><td><code>ricow start &lt;名字&gt; --demo</code></td><td>模拟资金</td><td><code>[exchange].demo_*</code></td></tr>
       <tr><td>实盘(主网真实资金)</td><td><code>live_enabled = true</code> + <code>ricow start &lt;名字&gt; --live --accept-risk</code></td><td>真实</td><td><code>[exchange].binance_*</code> + 首次风险确认 + Dry Run 时长门禁</td></tr>
@@ -68,9 +68,9 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
 <section>
   <h2>策略</h2>
   <p>策略是实现 <code>Strategy</code> trait 的 Rust 类型,注册在内置 <code>ricow_strategies</code> crate 里、编译进二进制。可直跑,也可手写实例 TOML 交给 daemon 托管:</p>
-<pre><code>ricow run shannon_neutral_grid_futures --pair SOLUSDT --param start_price=84.35   # 直跑(Dry Run)
+<pre><code>ricow run shannon_one_way_grid_futures --pair SOLUSDT --param start_price=84.35   # 直跑(Dry Run)
 ricow start &lt;名字&gt;    # daemon 托管实例($RICOW_ROOT/strategies/&lt;名字&gt;.toml)</code></pre>
-  <p class="note">内置策略: <code>shannon_neutral_grid_futures</code>(USDT-M 合约中性香农网格 —— 虚拟 1:1 账本、平衡价双向间距网格、方向 flag 间距放大、全仓清算模型)。
+  <p class="note">内置策略: <code>neutral_grid_futures</code>(币安式合约中性网格)、<code>shannon_one_way_grid_futures</code>(合约香农单向持仓策略 —— 三模式 neutral/long/short、虚拟 1:1 账本、方向 flag 间距放大、全仓清算模型; 定位长期低风险正向收益)。
   库 API 是策略开发者与界面开发者的唯一契约: <a href="https://github.com/ailenwu2000/ricow/blob/main/specs/strategy-api.md">specs/strategy-api.md</a>。</p>
 </section>
 

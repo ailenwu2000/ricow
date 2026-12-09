@@ -34,7 +34,7 @@ ricow-x86_64-unknown-linux-gnu/
 直接按 id 使用):
 
 ```bash
-ricow backtest --strategy shannon_neutral_grid_futures --pair SOLUSDT --days 30
+ricow backtest --strategy shannon_one_way_grid_futures --pair SOLUSDT --days 30
 ```
 
 内置策略 id 清单见报错提示或 `ricow backtest --help`; 交易对视野见 `ricow pairs`。
