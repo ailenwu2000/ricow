@@ -2133,7 +2133,7 @@ mod tests {
             r#"
 [strategy]
 name = "demo"
-type = "neutral_grid_futures"
+type = "shannon_one_way_grid_futures"
 enabled = true
 exchange = "binance"
 
@@ -2150,7 +2150,7 @@ atr_mult = 0.02
             ..Default::default()
         };
         let cfg = resolve_config(&args).unwrap();
-        assert_eq!(cfg.strategy_type, "neutral_grid_futures", "内置名保持注册表 id");
+        assert_eq!(cfg.strategy_type, "shannon_one_way_grid_futures", "内置名保持注册表 id");
         assert_eq!(cfg.get_str("pair"), Some("ETH"));
         assert_eq!(cfg.get_f64("atr_mult"), Some(0.02));
         assert_eq!(cfg.get_f64("min_spacing_pct"), Some(0.01), "--param 应覆盖 TOML");
@@ -2170,7 +2170,7 @@ atr_mult = 0.02
             r#"
 [strategy]
 name = "nopair"
-type = "neutral_grid_futures"
+type = "shannon_one_way_grid_futures"
 enabled = true
 exchange = "binance"
 "#,

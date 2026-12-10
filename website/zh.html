@@ -70,7 +70,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
   <p>策略是实现 <code>Strategy</code> trait 的 Rust 类型,注册在内置 <code>ricow_strategies</code> crate 里、编译进二进制。可直跑,也可手写实例 TOML 交给 daemon 托管:</p>
 <pre><code>ricow run shannon_one_way_grid_futures --pair SOLUSDT --param start_price=84.35   # 直跑(Dry Run)
 ricow start &lt;名字&gt;    # daemon 托管实例($RICOW_ROOT/strategies/&lt;名字&gt;.toml)</code></pre>
-  <p class="note">内置策略: <code>neutral_grid_futures</code>(币安式合约中性网格)、<code>shannon_one_way_grid_futures</code>(合约香农单向持仓策略 —— 三模式 neutral/long/short、虚拟 1:1 账本、方向 flag 间距放大、全仓清算模型; 定位长期低风险正向收益)。
+  <p class="note">内置策略: <code>shannon_one_way_grid_futures</code>(合约香农单向持仓策略 —— 三模式 neutral/long/short、虚拟 1:1 账本、方向 flag 间距放大、全仓清算模型; 定位长期低风险正向收益); <code>shannon_two_way_grid_futures</code>(合约香农双向持仓策略 —— hedge 模式当前纯多头市价网格、EMA 金叉死叉驱动 1:1 虚拟账本、|现价−平衡价| 超间距才成交、成交后平衡价 := 成交价、全仓清算)。
   库 API 是策略开发者与界面开发者的唯一契约: <a href="https://github.com/ailenwu2000/ricow/blob/main/specs/strategy-api.md">specs/strategy-api.md</a>。</p>
 </section>
 

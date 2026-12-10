@@ -8,9 +8,9 @@
 //! 新增策略 DoD = 新模块 + 注册表一行, 引擎/CLI/守卫零改动。
 
 pub mod manifest;
-pub mod neutral_grid;
 pub mod registry;
 pub mod shannon_one_way_grid;
+pub mod shannon_two_way_grid;
 
 pub use manifest::{ManifestParam, ParamType, StrategyManifest};
 pub use registry::{Registry, StrategyDef, find, ids, manifests};

@@ -662,7 +662,7 @@ mod tests {
         params.insert("atr_mult".into(), ConfigValue::Float(2.0));
         let config = StrategyConfig {
             name: "t".into(),
-            strategy_type: "neutral_grid_futures".into(),
+            strategy_type: "shannon_one_way_grid_futures".into(),
             enabled: true,
             exchange: "binance".into(),
             params,
@@ -674,7 +674,7 @@ mod tests {
         };
         let resolved = resolve_builtin(config).unwrap();
         // 070: type 保持注册表 id (loader 经 resolver 路由)。
-        assert_eq!(resolved.strategy_type, "neutral_grid_futures");
+        assert_eq!(resolved.strategy_type, "shannon_one_way_grid_futures");
         assert!(resolved.get_str("script").is_none(), "不再注入 script 参数");
         // 声明了 default 的键被注入(f64 / string 两类)
         assert_eq!(
@@ -682,17 +682,16 @@ mod tests {
             Some(0.002),
             "清单默认值应注入生效 params"
         );
-        assert_eq!(resolved.params.get("interval").and_then(|v| v.as_str()), Some("1h"));
+        assert_eq!(resolved.params.get("interval").and_then(|v| v.as_str()), Some("1m"));
         // 用户显式值不被覆盖
         assert_eq!(resolved.params.get("atr_mult").and_then(|v| v.as_f64()), Some(2.0));
-        // 必填且无默认值的键(pair)不注入; start_price 已从清单删除, 不得复活
+        // 必填且无默认值的键(pair)不注入
         assert_eq!(resolved.params.get("pair").and_then(|v| v.as_str()), Some("SOLUSDT"));
-        assert!(!resolved.params.contains_key("start_price"), "start_price 已删除, 不应出现");
         // market/position_mode/杠杆回填不受注入影响
         assert_eq!(resolved.market, "futures");
         assert_eq!(resolved.position_mode, "one-way");
         let bt = resolved.backtest.unwrap();
-        assert_eq!(bt.leverage, Some(10.0), "default_leverage 应回填 [backtest].leverage");
+        assert_eq!(bt.leverage, Some(3.0), "default_leverage 应回填 [backtest].leverage");
         // `fee_side`/`min_notional` 不是 [[params]] 清单参数: 逐字段合并进生效 [backtest] 段。
         assert_eq!(bt.fee_side, Some(0.0005), "清单 [backtest].fee_side 应合并进生效配置");
         assert_eq!(bt.min_notional, Some(5.0), "清单 [backtest].min_notional 应合并进生效配置");
@@ -732,22 +731,24 @@ mod tests {
             timestamp: chrono::Utc::now(),
             position_side: None,
         };
-        let mut report = ricow_strategy::BacktestReport::default();
-        report.total_trades = 3;
-        report.realized_pnl = Decimal::from(100);
-        report.total_fees = Decimal::from(2);
-        report.net_pnl = Decimal::from(98); // 引擎口径: 已实现 − 手续费
-        report.final_equity = Decimal::from(10150);
-        report.funding_net = Some(Decimal::from(50));
-        report.unrealized_pnl = Some(Decimal::from(2));
-        report.total_turnover = Decimal::from(250);
-        report.winning_trades = 3;
-        // 名义: 100 / 50 / 100 → 最小 50 最大 100; 买 2 卖 1。
-        report.fills = vec![
-            mk_fill(OrderSide::Buy, Decimal::from(10), Decimal::from(10)),
-            mk_fill(OrderSide::Buy, Decimal::from(1), Decimal::from(50)),
-            mk_fill(OrderSide::Sell, Decimal::from(5), Decimal::from(20)),
-        ];
+        let report = ricow_strategy::BacktestReport {
+            total_trades: 3,
+            realized_pnl: Decimal::from(100),
+            total_fees: Decimal::from(2),
+            net_pnl: Decimal::from(98), // 引擎口径: 已实现 − 手续费
+            final_equity: Decimal::from(10150),
+            funding_net: Some(Decimal::from(50)),
+            unrealized_pnl: Some(Decimal::from(2)),
+            total_turnover: Decimal::from(250),
+            winning_trades: 3,
+            // 名义: 100 / 50 / 100 → 最小 50 最大 100; 买 2 卖 1。
+            fills: vec![
+                mk_fill(OrderSide::Buy, Decimal::from(10), Decimal::from(10)),
+                mk_fill(OrderSide::Buy, Decimal::from(1), Decimal::from(50)),
+                mk_fill(OrderSide::Sell, Decimal::from(5), Decimal::from(20)),
+            ],
+            ..Default::default()
+        };
         let text = format_backtest_report(&report, "H", Decimal::from(10000), true, &[]);
         // 头条 = 权益口径 (期末权益 − 投入), 分解恒等式: 100 + 2 − 2 + 50 = 150。
         assert!(text.contains("总盈亏 (权益口径): +150.00 (+1.50%)"), "{text}");
@@ -769,12 +770,14 @@ mod tests {
     #[test]
     fn test_format_backtest_report_v2_spot_no_funding_line() {
         // 现货 (funding None): 分解无资金费项; 未实现由权益残差兜底 (引擎不记现货未实现)。
-        let mut report = ricow_strategy::BacktestReport::default();
-        report.total_trades = 1;
-        report.realized_pnl = Decimal::from(10);
-        report.total_fees = Decimal::from(1);
-        report.net_pnl = Decimal::from(9);
-        report.final_equity = Decimal::from(10020); // 残差 11 = 持仓盈亏(未实现)
+        let report = ricow_strategy::BacktestReport {
+            total_trades: 1,
+            realized_pnl: Decimal::from(10),
+            total_fees: Decimal::from(1),
+            net_pnl: Decimal::from(9),
+            final_equity: Decimal::from(10020), // 残差 11 = 持仓盈亏(未实现)
+            ..Default::default()
+        };
         let text = format_backtest_report(&report, "H", Decimal::from(10000), false, &[]);
         assert!(text.contains("总盈亏 (权益口径): +20.00 (+0.20%)"), "{text}");
         assert!(

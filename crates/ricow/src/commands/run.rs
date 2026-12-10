@@ -519,13 +519,13 @@ mod tests {
             r#"
 [strategy]
 name = "demo"
-type = "neutral_grid_futures"
+type = "shannon_one_way_grid_futures"
 enabled = {enabled}
 exchange = "binance"
 
 [strategy.params]
 pair = "ETH"
-order_size = 1.0
+atr_mult = 3.0
 "#
         )
     }
@@ -551,7 +551,7 @@ order_size = 1.0
         fs::write(dir.join("demo.toml"), valid_toml(true)).unwrap();
         let cfg = crate::commands::load_strategy_toml(&dir, "demo").expect("should load");
         assert_eq!(cfg.name, "demo");
-        assert_eq!(cfg.strategy_type, "neutral_grid_futures", "内置名保持注册表 id");
+        assert_eq!(cfg.strategy_type, "shannon_one_way_grid_futures", "内置名保持注册表 id");
         assert!(cfg.enabled);
         assert_eq!(cfg.get_str("pair"), Some("ETH"));
         assert!(cfg.get_str("script").is_none(), "070: 不再注入脚本");

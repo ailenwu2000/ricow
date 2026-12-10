@@ -27,7 +27,7 @@
 - **定位重述**: ricow = 面向普通用户的策略执行工具 —— 策略由开发者用 Rust 编写并测试, 用户配置即用; 不再有策略编写 / AI 生成 / 网页界面功能。
 - **Lua 体系删除**: mlua 沙箱、编译门禁、`strategies/*.lua` 脚本与 exec 组件、`ricow create`/`new`/`approve`/`deploy` 部署链全部下线; `specs/lua-api.md` 降为历史参考。
 - **AI 与 Web 删除**: `ricow ai` / `agent-kit` / `web` 命令与 `ai/`、`web/` 模块、rig/axum 依赖删除; 界面由他人基于 Rust 库 API 开发(bin 不可被链接),历史涉及 AI/Web 的计划项一律 **superseded-by-070**。
-- **新 crate**: `ricow_strategies`(内置 Rust 策略 + 工厂注册表, 依赖方向 `ricow_strategies → ricow_strategy ← ricow_engine`, 无环); 当前内置 1 个策略: 合约中性网格 `neutral_grid_futures`(071 由香农版重写为币安式固定金额双向网格)。
+- **新 crate**: `ricow_strategies`(内置 Rust 策略 + 工厂注册表, 依赖方向 `ricow_strategies → ricow_strategy ← ricow_engine`, 无环); 当前内置 2 个策略: 合约香农单向持仓策略 `shannon_one_way_grid_futures`(076 由中性香农网格产品化; 071 重写出的币安式 `neutral_grid_futures` 已于 2026-12-09 删除)/ 合约香农双向持仓策略 `shannon_two_way_grid_futures`(hedge 双向持仓, 当前纯多头市价网格、暂不对冲)。
 - **保留不动**: 引擎 / 撮合 / 账户 / 状态持久化 / 工程护栏 / Dry Run 与实盘门禁 / testnet 纪律 / SDD 流程 / 实例配置 TOML 机制。
 
 ## 项目更名与开源(2026-09-15)

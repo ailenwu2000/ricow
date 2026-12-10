@@ -70,7 +70,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ailenwu2000/ricow/
   <p>Strategies are Rust types implementing the <code>Strategy</code> trait, registered in the built-in <code>ricow_strategies</code> crate and compiled into the binary. Run one directly, or hand-write an instance TOML for the daemon:</p>
 <pre><code>ricow run shannon_one_way_grid_futures --pair SOLUSDT --param start_price=84.35   # direct run (Dry Run)
 ricow start &lt;name&gt;    # daemon-managed instance ($RICOW_ROOT/strategies/&lt;name&gt;.toml)</code></pre>
-  <p class="note">Built-in: <code>neutral_grid_futures</code> (Binance-style neutral futures grid), <code>shannon_one_way_grid_futures</code> (Shannon one-way-position grid — three modes neutral/long/short, virtual 1:1 ledger, direction-flag spacing widening, cross-margin model; built for long-horizon low-risk steady carry).
+  <p class="note">Built-in: <code>shannon_one_way_grid_futures</code> (Shannon one-way-position grid — three modes neutral/long/short, virtual 1:1 ledger, direction-flag spacing widening, cross-margin model; built for long-horizon low-risk steady carry); <code>shannon_two_way_grid_futures</code> (Shannon hedge-mode grid, currently long-only — a market-order event model: EMA golden/death-cross drives the 1:1 virtual ledger, either side trades only when |price − balance price| exceeds the grid spacing, each fill resets the balance price, cross-margin model).
   The library API is the single contract for strategy authors and UI developers: <a href="https://github.com/ailenwu2000/ricow/blob/main/specs/strategy-api.md">specs/strategy-api.md</a>.</p>
 </section>
 

@@ -17,7 +17,7 @@
 
 ### 二、策略层 = Rust 原生代码(070 修订)
 策略 = `Strategy` trait 的 Rust 实现, 内置于 `ricow_strategies` crate、经工厂注册表登记, 引擎按 `StrategyResolver` 装载(原 Lua 脚本体系与 exec 组件已于 070 整体删除)。
-内置策略编译期进二进制(当前 2 个: 合约中性网格 `neutral_grid_futures`、合约香农单向持仓策略 `shannon_one_way_grid_futures`); 用户只做配置与运行, 新增策略 = `ricow_strategies` 新模块 + 注册表加一行, 引擎/CLI 零改动。
+内置策略编译期进二进制(当前 2 个: 合约香农单向持仓策略 `shannon_one_way_grid_futures` / 合约香农双向持仓策略 `shannon_two_way_grid_futures`); 用户只做配置与运行, 新增策略 = `ricow_strategies` 新模块 + 注册表加一行, 引擎/CLI 零改动。
 **架构铁律(最高约束)**: 项目只提供策略的运行环境与数据 API, **所有交易逻辑都在策略(Rust 代码)中**; 引擎(`ricow_engine`)/ CLI / 绑定层**零策略参数名**(策略参数只能由策略自己经 `ctx.config()` 读), 数据由策略 `need_klines` 声明、引擎按声明供给(声明式、无前视), 由 `crates/ricow_strategy/tests/architecture_guard.rs` 机械锁死; 以后任何修改不得破坏此分层。详见 `specs/strategy-api.md` 与 `specs/architecture.md` §四。
 
 ### 三、测试纪律(不可协商)

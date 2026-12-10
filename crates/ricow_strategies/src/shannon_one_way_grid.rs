@@ -34,10 +34,77 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use crate::manifest::{ManifestParam, ParamType, StrategyManifest};
-use crate::neutral_grid::{
-    cancel_pending, cfg_str, detect_quote, f64_of, interval_secs, num, place_limit,
-};
 use ricow_strategy::ConfigValue;
+
+// ---- ctx 读取助手 (Decimal → f64 快照口径) ----
+
+/// 报价资产推导: pair 尾部匹配, 兜底 "USDT"。
+fn detect_quote(pair: &str) -> String {
+    const QUOTES: [&str; 8] = ["USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI", "EUR", "USD"];
+    for q in QUOTES {
+        if pair.len() > q.len() && pair.ends_with(q) {
+            return q.to_string();
+        }
+    }
+    "USDT".to_string()
+}
+
+fn num(ctx: &dyn Context, key: &str, dflt: f64) -> f64 {
+    // config_f64 缺失/0 → 兜底默认 (String 数值同口径 parse)。
+    let v = match ctx.config().params.get(key) {
+        Some(ConfigValue::Float(f)) => Some(*f),
+        Some(ConfigValue::Integer(i)) => Some(*i as f64),
+        Some(ConfigValue::String(s)) => s.parse::<f64>().ok(),
+        _ => None,
+    };
+    match v {
+        Some(v) if v != 0.0 => v,
+        _ => dflt,
+    }
+}
+
+fn cfg_str<'a>(ctx: &'a dyn Context, key: &str) -> &'a str {
+    ctx.config().get_str(key).unwrap_or("")
+}
+
+/// 主时钟周期标签 → 秒 (未知/空回退 3600)。
+fn interval_secs(tf: &str) -> i64 {
+    ricow_strategy::tf_ms_of(tf).map_or(3600, |ms| (ms / 1000).max(1))
+}
+
+fn f64_of(d: Option<Decimal>) -> f64 {
+    d.and_then(|v| v.to_f64()).unwrap_or(0.0)
+}
+
+/// 撤单指令 (撤该 pair 全部在途挂单)。
+fn cancel_pending(pair: &str) -> OrderRequest {
+    OrderRequest {
+        client_order_id: String::new(),
+        pair: pair.to_string(),
+        side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        price: None,
+        size: Decimal::ZERO,
+        reduce_only: false,
+        position_side: None,
+        action: OrderAction::CancelPending,
+    }
+}
+
+/// 普通限价下单 (不带 position_side/reduce_only, one-way 语义: 空仓卖出即开空)。
+fn place_limit(pair: &str, side: OrderSide, price: Decimal, size: Decimal) -> OrderRequest {
+    OrderRequest {
+        client_order_id: String::new(),
+        pair: pair.to_string(),
+        side,
+        order_type: OrderType::Limit,
+        price: Some(price),
+        size,
+        reduce_only: false,
+        position_side: None,
+        action: OrderAction::Place,
+    }
+}
 
 /// 方向 flag 间距指数放大: 返回 (买间距, 卖间距)。
 /// 指数 e = max(|flag|−1, 0): |flag|≤1 两侧均不放大; flag<0 (净买) → 买间距 × mult^e;

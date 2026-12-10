@@ -33,7 +33,7 @@ ricow_core: Exchange trait ─► ricow_binance
 | ricow_core | 核心类型(Order/Position/Balance/Kline…)+ Exchange trait |
 | ricow_binance | Binance 现货 REST/HMAC/WS (place_order/cancel/account) + USDT-M 公共数据源 (`FuturesDataClient`: fapi K 线 / 首档 MMR 表) + **fapi 签名交易客户端 `FuturesClient`** (下单/账户/持仓/杠杆/双向持仓, 2026-09-04 testnet 联调新增; 域名 RICOW_BN_BASE_URL / RICOW_FAPI_BASE_URL 可配 demo 测试网) |
 | ricow_strategy | 契约层: `Strategy`/`Context`/`StrategyResolver` trait + 配置(`StrategyConfig`/`BacktestToml`)/ 回测上下文 / 指标(ta)/ PnL / SQLite / **固定工程护栏 `order_guard` = 下单频率 100 单·秒⁻¹ + 单笔名义 ≤ 报价资产权益×10**(两条都是固定常量不进配置面; 只拦数量级笔误不拦"策略就是要重仓"。2026-09-16 019-R5 删除原 `risk.rs` 四条静态限额与装配器; **名义上限为 057-P0-D 新增, 只在 Dry Run 与实盘装配 —— 回测无实时权益基准故不装**; 原 Lua 沙箱 `lua.rs`/`mlua`/exec 注册已于 070 整体删除) |
-| ricow_strategies | ★ 070 新 crate: 内置策略库 —— `StrategyManifest` 类型 + 工厂注册表(`registry.rs` 的 `BUILTIN`: id → manifest + 构造器)+ Rust 策略实现(当前 1 个: `neutral_grid.rs` 合约中性香农网格); 新增策略 = 新模块 + 注册表加一行(引擎/CLI/守卫零改动, 有 dummy 策略扩展性测试钉死) |
+| ricow_strategies | ★ 070 新 crate: 内置策略库 —— `StrategyManifest` 类型 + 工厂注册表(`registry.rs` 的 `BUILTIN`: id → manifest + 构造器)+ Rust 策略实现(当前 2 个: `shannon_one_way_grid.rs` 合约香农单向持仓策略 / `shannon_two_way_grid.rs` 合约香农双向持仓策略); 新增策略 = 新模块 + 注册表加一行(引擎/CLI/守卫零改动, 有 dummy 策略扩展性测试钉死) |
 | ricow_engine | headless 核心: Engine 命令分发 / backtest_runner(单标的 + 组合) / loader(经全局 `StrategyResolver` 路由, 070 删 `"lua"` 分支)/ market / **美股层 `nasdaq`(Nasdaq 日线客户端) / `us_tickers`(bStock↔美股映射, 70 只快照) / `market_class`(bStock 现货池识别, 通用能力保留: 当前无内置消费者)**(原 `confirm.rs` preview 机制随 070 删除, 实盘确认走 `ctrl.rs` 内联短语) |
 | ricow | 二进制 `ricow`: clap 子命令分发 + 单一配置文件读写 `commands/config_file.rs`(070 起未知段忽略 + WARN; 老配置 `[ai]`/`[ui]` 段照常解析不报错) + `strategies/catalog.rs`(注册表薄视图, 仅 id 清单)。**原 AI 助手 `ai/` 与 Web UI `web/` 模块已于 070 整体删除**(界面由他人基于库 API 开发, 契约见 strategy-api.md; bin 不可被链接) |
 
@@ -80,11 +80,12 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   - **回测/实盘对称**: 同一份策略代码在回测与实盘零改动可运行, 两路径都走「声明 → 供给 → 读」, 不允许为任一路径在引擎里硬编码。
   - **on_init 幂等约定**: 声明阶段(`on_init` 里的 `need_klines`)只依赖 config, 不依赖 balance/K 线; 回测装配会先跑一次 `on_init` 收集声明再拉数, 故 `on_init` 必须可重复调用。
 - ~~**exec.\*** 执行组件(引擎内置 Rust 实现, 加载时注册全局表, 脚本内可覆盖): `levels` / `pullback_triggered` / `detect_quote` / `ticks_per` / `slice_due` / `side_order`~~ —— 070 随 Lua 体系删除(逻辑并入 Rust 策略本体)
-- 内置策略**共 1 个**(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行):
-  - `neutral_grid_futures` — 合约中性网格(071 由香农版重写为币安式固定金额双向网格, Rust 实现 `ricow_strategies/src/neutral_grid.rs`)
+- 内置策略**共 2 个**(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行):
+  - `shannon_one_way_grid_futures` — 合约香农单向持仓策略(Rust 实现 `ricow_strategies/src/shannon_one_way_grid.rs`, 076 由中性香农网格产品化; 币安式 `neutral_grid_futures` 已于 2026-12-09 删除 —— 仿币安固定金额网格不安全, 整体下线)
+  - `shannon_two_way_grid_futures` — 合约香农双向持仓策略(Rust 实现 `ricow_strategies/src/shannon_two_way_grid.rs`): hedge 持仓模式当前纯多头市价网格(暂不对冲), EMA 金叉死叉驱动 1:1 虚拟账本, |现价−平衡价| 超间距才市价成交、成交后平衡价 := 成交价, 全仓清算
   - 历史清单(Lua 时代内置, **070 全部删除**, 以下仅作历史叙述): `strategies/spot/linear_position_grid.lua` — 现货线性仓位网格(051); `strategies/spot/smart_position.lua` — 现货智能持仓; `strategies/futures/` 合约网格系列 3 个 `shannon_grid_futures`(纯多头) / `shannon_neutral_grid_futures`(中性) / `shannon_short_grid_futures`(做空)
   - ~~现货 `shannon_spot_grid` / `paired_grid` / `shannon_grid` / `shannon_virtual_grid`~~ — **已于 2026-10-09 删除**(现货只保留 linear_position_grid)
-  - **内置清单的必填参数无默认值** —— 直接跑内置策略前先看该策略注册表 manifest 的 `params` schema; 缺必填会 `[FATAL]` 停机 0 成交(旧 `shannon_neutral_grid_futures` 的 `start_price` 即此类, 071 重写后已无必填参数)。
+  - **内置清单的必填参数无默认值** —— 直接跑内置策略前先看该策略注册表 manifest 的 `params` schema; 缺必填会 `[FATAL]` 停机 0 成交(旧 `shannon_neutral_grid_futures` 的 `start_price` 即此类; 现内置清单必填为 `pair`)。
   - ~~`strategies/builtin/bs_momentum.lua`~~ — **已于 2026-09-11 删除** (真实 bStock 成交轨期望 ≈0:
     spot 91 天 每 bar −0.0198% / futures 220 天 +0.0367%; 七年 R1 数字含幸存者偏误不作证据);
     同批删除的还有 `bs_intraday_top5.lua`(日内 Top5, 成本算术否决)。证据见 specs/research/。
@@ -200,7 +201,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   - 数据缺口校验(038 P1-D): 取数后按周期步长扫 `open_time` 连续性, 有缺口即**硬报错**(列前 5 处 + 如实说明"另有 N 处未列出"),
     不再拿稀疏 K 线静默回测出一份看着正常的报告
   - 数据源按市场分支: 现货走交易所 REST; 合约 (futures) 走 fapi 公共数据源 (K 线; MMR 按 symbol 内置首档表,表外回落 1.0%)
-  - 直跑模式: `--strategy <内置 id>` — 经 `ricow_strategies` 注册表 manifest 回填 `market`/`position_mode`/杠杆与参数默认值(bin 侧 `commands/mod.rs::resolve_builtin`; 原 `|lua` 分支与 `resolve_builtin_script` 注入 Lua 源码已随 070 删除); 内置 id 清单见 `ricow_strategies::ids()`(共 1 个: `neutral_grid_futures`)
+  - 直跑模式: `--strategy <内置 id>` — 经 `ricow_strategies` 注册表 manifest 回填 `market`/`position_mode`/杠杆与参数默认值(bin 侧 `commands/mod.rs::resolve_builtin`; 原 `|lua` 分支与 `resolve_builtin_script` 注入 Lua 源码已随 070 删除); 内置 id 清单见 `ricow_strategies::ids()`(共 2 个: `shannon_one_way_grid_futures` / `shannon_two_way_grid_futures`)
   - 实例配置模式: `--strategy <name>` 命中 `strategies/<name>.toml` 加载(`type` 填内置策略 id, 参数值在 `[strategy.params]`; 原 `script_path`/内嵌 `script` 的 Lua 通道已随 070 删除)
 - 启动: `ricow start <name>`(经 daemon 后台运行) / `ricow run <name>`(前台调试; 默认 Dry Run, TOML `enabled=false` 拒绝启动)
 - ~~选币: `ricow scan …`~~ —— **已于 2026-09-15 删除**(020-platform-scope-trim: 选币/研究入口与"运行策略的平台"定位正交; 用户拍板删除, 不留废弃代码)
@@ -309,7 +310,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   Dry Run / 回测 / 沙箱不受此门禁影响。
 - **平台不做投资判断**(2026-09-16, 019-R5; 宪法 §安全要求已同步修订) —— 赚赔政策属于策略, 平台只做执行 + 数据 + 门禁 + 状态:
   - **已删除**: `risk.rs` 的四条静态限额规则(最大持仓 / 单日最大亏损 / 最小订单 / 最大滑点)、`RiskSettings` / `RiskEngine` 装配器、`config.rs` 的 `RiskConfig` 与 `validate_risk()`、死模块 `scheduler.rs`; 老策略 TOML 残留的 `[risk]` 段与 `risk_*` 参数被 serde 忽略(**不再生效**, 装载不报错), 不做迁移脚本。
-  - 策略自管: 用只读 `ctx.net_pnl()` / `ctx.equity()` 实现止损/回撤/仓位政策(内置 `neutral_grid_futures` 的爆仓即停机为参考写法); ~~平台级两级亏损熔断~~ 已于 2026-09-15 删除(020)。
+  - 策略自管: 用只读 `ctx.net_pnl()` / `ctx.equity()` 实现止损/回撤/仓位政策(内置 `shannon_one_way_grid_futures` 的爆仓即停机为参考写法); ~~平台级两级亏损熔断~~ 已于 2026-09-15 删除(020)。
   - **保留**: 固定工程护栏 `ricow_strategy::order_guard` —— 三条 `place_order` 顶部拦截两条规则, **判定顺序刻意 = 先频率后名义**(`guard_check`):
     1. **下单频率上限**: 滑动窗口 1s, 固定 100/s, 计数对全部 pair 共享, 防 bug 风暴下单被交易所限流封禁。**回测 / Dry Run / 实盘三条路径同一装配**。
     2. **单笔名义上限**(057-P0-D 新增): `NOTIONAL_LIMIT_MULTIPLE = 10`, 单笔名义 > 报价资产权益 × 10 即拒。**只拦数量级笔误**(把 1000 当 0.1、漏小数点), **不拦"策略就是要重仓"** —— 那是仓位政策 = 投资判断。权益**只取报价资产余额, 不加持仓市值**(逐仓/全仓/标记价各市场口径不同, 算不准反误拒); **取不到即放行**(没基准时拒单会把正常下单误拒, 比不拦更坏)。
