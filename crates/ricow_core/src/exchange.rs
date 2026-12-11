@@ -8,8 +8,8 @@ use rust_decimal::Decimal;
 
 use crate::error::{CoreError, CoreResult};
 use crate::types::{
-    Balance, FundingIncome, Kline, Market, OrderAck, OrderBook, OrderBookUpdate, OrderInfo,
-    OrderRequest, Position, TradeFee, UserEvent,
+    Balance, BookTicker, FundingIncome, Kline, Market, OrderAck, OrderBook, OrderBookUpdate,
+    OrderInfo, OrderRequest, Position, TradeFee, UserEvent,
 };
 
 /// 交易所抽象层。
@@ -65,6 +65,28 @@ pub trait Exchange: Send + Sync {
     /// 撤单
     async fn cancel_order(&self, pair: &str, order_id: &str) -> CoreResult<()>;
 
+    /// 把时钟预检测得的偏差 (ms, 本机 - 交易所服务器) 应用到签名时间戳。
+    ///
+    /// 默认 no-op。合约覆写 (v4): demo 服务器集群时钟互差实测可达秒级且随负载漂移
+    /// (specs/testnet.md), 预检只挡启动、运行中仍会间歇 -1021 —— 用预检样本保守
+    /// (超前侧) 校正 timestamp, 根治而非碰运气。
+    fn apply_clock_skew(&self, _skew_ms: i64) {}
+
+    /// 原子换单 (撤 `cancel_client_order_id` 旧单 + 下 `req` 新单, 交易所侧一次往返)。
+    ///
+    /// 默认不支持: 只有具备**原子**撤下通道的市场覆写 (合约 WS `order.modify`, v4)。
+    /// 绝不用"撤+下两步"模拟 —— 中间失败会留下无对冲的仓位缺口 (v4 拍板)。
+    async fn replace_order(
+        &self,
+        req: &OrderRequest,
+        cancel_client_order_id: &str,
+    ) -> CoreResult<OrderAck> {
+        let _ = (req, cancel_client_order_id);
+        Err(CoreError::InvalidArgument(
+            "该交易所不支持原子换单 (OrderAction::Replace)".into(),
+        ))
+    }
+
     /// 查询未成交挂单 (停机清理: 撤单兜底与残留提示的数据源)
     async fn get_open_orders(&self, pair: &str) -> CoreResult<Vec<OrderInfo>>;
 
@@ -87,6 +109,20 @@ pub trait Exchange: Send + Sync {
         &self,
         pair: &str,
     ) -> CoreResult<Pin<Box<dyn Stream<Item = OrderBookUpdate> + Send>>>;
+
+    /// 订阅实时最优买卖价 (`@bookTicker`, v4 行情提速)。
+    ///
+    /// 默认 = 不支持 (Err) → 引擎如实记日志后继续只消费 `subscribe_orderbook` 盘口流;
+    /// 币安现货/合约覆盖为对应 bookTicker 流 (实时顶价, 无 100ms 批处理)。
+    async fn subscribe_book_ticker(
+        &self,
+        pair: &str,
+    ) -> CoreResult<Pin<Box<dyn Stream<Item = BookTicker> + Send>>> {
+        let _ = pair;
+        Err(CoreError::InvalidArgument(
+            "该市场不支持 bookTicker 订阅 (引擎将沿用盘口流)".into(),
+        ))
+    }
 
     /// 资金费流水 (014, 合约账户级事实): `start_ms` = 增量拉取水位, 以交易所账单为准(不自算费率×名义)。
     /// 默认实现 = 空(现货无资金费概念), 合约实现覆盖之。

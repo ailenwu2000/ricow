@@ -300,6 +300,7 @@ impl BinanceClient {
         quantity: &str,
         price: Option<&str>,
         client_order_id: &str,
+        time_in_force: Option<ricow_core::TimeInForce>,
     ) -> CoreResult<Value> {
         let mut params: Vec<(String, String)> = vec![
             ("symbol".into(), symbol.to_uppercase()),
@@ -310,7 +311,11 @@ impl BinanceClient {
         ];
         if let Some(p) = price {
             params.push(("price".into(), p.to_string()));
-            params.push(("timeInForce".into(), "GTC".into()));
+            // v4: TIF 由请求携带 (None = GTC, 与旧硬编码一致); GTX 已在 spot 适配层拦截
+            params.push((
+                "timeInForce".into(),
+                time_in_force.unwrap_or_default().as_str().to_string(),
+            ));
         }
         self.signed_post("/api/v3/order", &params).await
     }

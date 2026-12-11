@@ -17,6 +17,7 @@ mod tests {
     fn catalog_matches_registry() {
         let ids = ids();
         assert!(!ids.is_empty(), "注册表不应为空");
+        assert!(ids.contains(&"neutral_grid_futures"));
         assert!(ids.contains(&"shannon_one_way_grid_futures"));
         assert!(ids.contains(&"shannon_two_way_grid_futures"));
     }

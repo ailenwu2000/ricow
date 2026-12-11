@@ -79,7 +79,7 @@ async fn demo_spot_user_stream_delivers_fill() {
 
     let cid = format!("ricow-u-{}", chrono::Utc::now().timestamp_millis());
     let ack = c
-        .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, &cid)
+        .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, &cid, None)
         .await
         .expect("市价买入失败");
     println!("市价买入 OK orderId={} cid={cid}", ack["orderId"]);
@@ -146,7 +146,7 @@ async fn demo_spot_user_stream_delivers_fill() {
     if aligned >= m.min_size {
         let close_cid = format!("ricow-uc-{}", chrono::Utc::now().timestamp_millis());
         let sell = c
-            .place_order(symbol, "SELL", "MARKET", &aligned.to_string(), None, &close_cid)
+            .place_order(symbol, "SELL", "MARKET", &aligned.to_string(), None, &close_cid, None)
             .await
             .expect("清理平仓失败");
         println!("== 清理平仓 OK orderId={} cid={close_cid} qty={aligned}", sell["orderId"]);
@@ -178,7 +178,7 @@ async fn demo_spot_user_stream_events_carry_client_order_id() {
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     let cid = format!("ricow-cid-{}", chrono::Utc::now().timestamp_millis());
-    c.place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, &cid).await.expect("下单失败");
+    c.place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, &cid, None).await.expect("下单失败");
 
     let mut seen = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
@@ -207,7 +207,7 @@ async fn demo_spot_user_stream_events_carry_client_order_id() {
     if filled > Decimal::ZERO {
         let close_cid = format!("ricow-cc-{}", chrono::Utc::now().timestamp_millis());
         let sell = c
-            .place_order(symbol, "SELL", "MARKET", &filled.to_string(), None, &close_cid)
+            .place_order(symbol, "SELL", "MARKET", &filled.to_string(), None, &close_cid, None)
             .await
             .expect("清理平仓失败");
         println!("清理平仓 OK orderId={}", sell["orderId"]);

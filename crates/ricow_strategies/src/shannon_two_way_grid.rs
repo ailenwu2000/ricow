@@ -19,7 +19,8 @@
 use std::collections::HashMap;
 
 use ricow_core::{
-    CoreResult, OrderAction, OrderFill, OrderRequest, OrderSide, OrderStatus, OrderType, OrderUpdate,
+    CoreResult, OrderAction, OrderFill, OrderRequest, OrderSide, OrderStatus, OrderType,
+    OrderUpdate,
 };
 use ricow_strategy::{Context, Strategy, StrategyConfig};
 use rust_decimal::prelude::ToPrimitive;
@@ -75,6 +76,8 @@ fn cancel_pending(pair: &str) -> OrderRequest {
         reduce_only: false,
         position_side: None,
         action: OrderAction::CancelPending,
+        time_in_force: None,
+        replace: None,
     }
 }
 
@@ -97,17 +100,27 @@ fn place_market_ps(
         reduce_only,
         position_side: Some(ps.to_string()),
         action: OrderAction::Place,
+        time_in_force: None,
+        replace: None,
     }
 }
 
 fn signal_interval(ctx: &dyn Context) -> String {
     let v = cfg_str(ctx, "signal_interval");
-    if v.is_empty() { "1h".to_string() } else { v.to_string() }
+    if v.is_empty() {
+        "1h".to_string()
+    } else {
+        v.to_string()
+    }
 }
 
 fn atr_interval(ctx: &dyn Context) -> String {
     let v = cfg_str(ctx, "atr_interval");
-    if v.is_empty() { "1h".to_string() } else { v.to_string() }
+    if v.is_empty() {
+        "1h".to_string()
+    } else {
+        v.to_string()
+    }
 }
 
 /// 策略实现 (纯多头网格, 市价单事件模型)。
@@ -385,7 +398,8 @@ impl ShannonTwoWayGridFutures {
             );
             self.log(ctx, msg);
         }
-        Decimal::from_f64_retain(q).map(|size| place_market_ps(pair, OrderSide::Buy, "long", size, "GRID-B", false))
+        Decimal::from_f64_retain(q)
+            .map(|size| place_market_ps(pair, OrderSide::Buy, "long", size, "GRID-B", false))
     }
 
     /// 死叉市价卖平多: 1:1 恢复公式, cap 到引擎多仓; 无仓位 → 影子卖出 (虚拟推进, 无订单)。
@@ -414,11 +428,7 @@ impl ShannonTwoWayGridFutures {
             let msg = format!(
                 "[shannon_two_way_grid_futures] 死叉无仓影子卖出: 意向 {:.6} @ {:.4} -> \
                  虚拟仓位 {:.6} 平衡 {:.4} (影子 {} 次)",
-                q,
-                price,
-                self.v_pos,
-                price,
-                self.shadow_count
+                q, price, self.v_pos, price, self.shadow_count
             );
             self.log(ctx, msg);
             return vec![];
@@ -482,7 +492,11 @@ impl Strategy for ShannonTwoWayGridFutures {
         self.quote_asset = detect_quote(&pair);
         let interval = {
             let v = cfg_str(ctx, "interval");
-            if v.is_empty() { "1h".to_string() } else { v.to_string() }
+            if v.is_empty() {
+                "1h".to_string()
+            } else {
+                v.to_string()
+            }
         };
         ctx.need_klines("primary", &interval, 1000);
         let sig_intv = signal_interval(ctx);
@@ -570,7 +584,8 @@ impl Strategy for ShannonTwoWayGridFutures {
             self.v_pos_seed = self.v_pos + self.shadow_qty - self.r_long;
             let msg = if self.halted {
                 self.fatal = 1.0;
-                "[shannon_two_way_grid_futures] 续接: 上次已停机(halted=true) -> 本次不再交易".to_string()
+                "[shannon_two_way_grid_futures] 续接: 上次已停机(halted=true) -> 本次不再交易"
+                    .to_string()
             } else {
                 format!(
                     "[shannon_two_way_grid_futures] 续接: 平衡 {:.4} 多仓 {:.6} 虚拟仓位 {:.6}",
@@ -653,7 +668,8 @@ impl Strategy for ShannonTwoWayGridFutures {
 
         // 引擎仓位每决策 bar 重同步 (卖侧 cap 真值)。
         self.r_long = self.pos_size(ctx, &pair, OrderSide::Buy);
-        self.avg_l = if self.r_long > 0.0 { self.pos_entry(ctx, &pair, OrderSide::Buy) } else { 0.0 };
+        self.avg_l =
+            if self.r_long > 0.0 { self.pos_entry(ctx, &pair, OrderSide::Buy) } else { 0.0 };
 
         // 网格运行期每 bar 先清历史在途 (未成交的旧市价单属过期决策)。
         let stale_sweep: Vec<OrderRequest> =
@@ -722,10 +738,11 @@ impl Strategy for ShannonTwoWayGridFutures {
             if self.lb.is_none() {
                 self.seed_ledger(ctx, price, spacing, leverage);
             }
-            let gated = self.first_pending
-                || self.lb.is_some_and(|b| (price - b).abs() > spacing);
+            let gated = self.first_pending || self.lb.is_some_and(|b| (price - b).abs() > spacing);
             if gated {
-                if let Some(req) = self.buy_order(ctx, &pair, price, fee_side, min_notional, leverage) {
+                if let Some(req) =
+                    self.buy_order(ctx, &pair, price, fee_side, min_notional, leverage)
+                {
                     self.first_pending = false;
                     trade.push(req);
                 }
@@ -757,8 +774,11 @@ impl Strategy for ShannonTwoWayGridFutures {
         if fill.client_order_id.starts_with("LIQ-") {
             self.liq_count += 1;
             // 均值成本取策略自记账 (LIQ 派发时引擎仓位已清, pos_entry 不可得)。
-            let avg_cost =
-                if self.l_buy_qty > 0.0 { self.l_buy_notional / self.l_buy_qty } else { self.avg_l };
+            let avg_cost = if self.l_buy_qty > 0.0 {
+                self.l_buy_notional / self.l_buy_qty
+            } else {
+                self.avg_l
+            };
             self.liq_pnl += size * (px - avg_cost);
             self.fill_count += 1;
             self.r_long = self.pos_size(ctx, &pair, OrderSide::Buy);
@@ -768,10 +788,7 @@ impl Strategy for ShannonTwoWayGridFutures {
             let msg = format!(
                 "[shannon_two_way_grid_futures] [FATAL] 💥 爆仓 -> 停机: 强平成交 {:.6} @ {:.4} \
                  (侧={:?} 费 {:.4}) -> 全撤在途挂单, 不再交易",
-                size,
-                px,
-                fill.position_side,
-                fee
+                size, px, fill.position_side, fee
             );
             self.log(ctx, msg);
             return vec![cancel_pending(&pair)];
@@ -821,8 +838,7 @@ impl Strategy for ShannonTwoWayGridFutures {
 
         // 对账 1: 现金恒等式 v_cash = 播种现金 − Σ买(名义+费) + Σ卖(名义−费) + Σ影子卖(名义−费)。
         let l_fee_total = self.l_buy_fee + self.l_sell_fee;
-        let v_recon = self.v_cash_seed
-            - (self.l_buy_notional + self.l_buy_fee)
+        let v_recon = self.v_cash_seed - (self.l_buy_notional + self.l_buy_fee)
             + (self.l_sell_notional - self.l_sell_fee)
             + (self.shadow_notional - self.shadow_fee);
         let v_recon_diff = self.v_cash - v_recon;
@@ -852,7 +868,13 @@ impl Strategy for ShannonTwoWayGridFutures {
              跳过(ATR {}, 信号 {}, 小名义 {}) 买拒 {} 卖拒 {} 资金不足买 {} | \
              期末多仓 {:.6} 平衡 {} | 虚拟现金 {:.2} 虚拟仓位 {:.6} | \
              权益 {:.2} / 爆仓 {} 次(损失 {:.2}) / 镜像差 {:.8}",
-            if self.cross_state == 1 { "金叉" } else if self.cross_state == -1 { "死叉" } else { "未定" },
+            if self.cross_state == 1 {
+                "金叉"
+            } else if self.cross_state == -1 {
+                "死叉"
+            } else {
+                "未定"
+            },
             self.fill_count,
             self.l_buy_count,
             self.l_sell_count,
@@ -925,10 +947,19 @@ impl Strategy for ShannonTwoWayGridFutures {
         self.state_set("stat_eff_leverage", format!("{:.1}", num(ctx, "leverage", 3.0)));
         self.state_set("stat_eff_invest_amount", format!("{:.2}", num(ctx, "invest_amount", 0.0)));
         self.state_set("stat_eff_signal_interval", signal_interval(ctx));
-        self.state_set("stat_eff_ema_fast", format!("{}", num(ctx, "ema_fast", 3.0).floor() as i64));
-        self.state_set("stat_eff_ema_slow", format!("{}", num(ctx, "ema_slow", 6.0).floor() as i64));
+        self.state_set(
+            "stat_eff_ema_fast",
+            format!("{}", num(ctx, "ema_fast", 3.0).floor() as i64),
+        );
+        self.state_set(
+            "stat_eff_ema_slow",
+            format!("{}", num(ctx, "ema_slow", 6.0).floor() as i64),
+        );
         self.state_set("stat_eff_atr_interval", atr_interval(ctx));
-        self.state_set("stat_eff_atr_period", format!("{}", num(ctx, "atr_period", 14.0).floor() as i64));
+        self.state_set(
+            "stat_eff_atr_period",
+            format!("{}", num(ctx, "atr_period", 14.0).floor() as i64),
+        );
         self.state_set("stat_eff_atr_mult", format!("{:.4}", num(ctx, "atr_mult", 1.5)));
         self.state_set(
             "stat_eff_min_spacing_pct",
@@ -1216,7 +1247,11 @@ mod tests {
             if p.key == "pair" || p.key == "interval" {
                 continue;
             }
-            assert!(!ricow_strategy::is_engine_channel_key(&p.key), "参数键撞引擎通道键: {}", p.key);
+            assert!(
+                !ricow_strategy::is_engine_channel_key(&p.key),
+                "参数键撞引擎通道键: {}",
+                p.key
+            );
         }
     }
 
@@ -1227,7 +1262,8 @@ mod tests {
         push_ramp(&mut k, 25, 100.0, 1.0); // 预热 (ATR/EMA 就绪)
         push_dip(&mut k, 40, 125.0, 1.0); // 死叉态下跌
         let mut strategy = ShannonTwoWayGridFutures::default();
-        let report = ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
+        let report =
+            ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
         assert_eq!(stat_i64(&report, "stat_l_buy_count"), 0, "死叉不得买入");
         assert_eq!(stat_i64(&report, "stat_l_sell_count"), 0, "无平衡价不得卖出");
         assert_eq!(stat_i64(&report, "stat_shadow_count"), 0, "无平衡价不得影子卖出");
@@ -1242,7 +1278,8 @@ mod tests {
         let mut k = Vec::new();
         push_ramp(&mut k, 30, 100.0, 1.0);
         let mut strategy = ShannonTwoWayGridFutures::default();
-        let report = ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
+        let report =
+            ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
         assert!(stat_i64(&report, "stat_l_buy_count") >= 1, "金叉首次交易应买入");
         assert!(stat_f64(&report, "stat_pos_long_final") > 0.0, "应持有引擎多仓");
         assert!(stat_f64(&report, "stat_lb") > 0.0, "平衡价应已建立");
@@ -1259,7 +1296,8 @@ mod tests {
         push_ramp(&mut k, 60, 100.0, 1.0);
         let params = [("atr_mult", ConfigValue::Float(0.5))];
         let mut strategy = ShannonTwoWayGridFutures::default();
-        let report = ricow_engine::run_backtest(test_config(&params), balance(), &k, &mut strategy, false);
+        let report =
+            ricow_engine::run_backtest(test_config(&params), balance(), &k, &mut strategy, false);
         assert_eq!(stat_i64(&report, "stat_l_buy_count"), 1, "缓升应只有首次交易一笔");
         assert_eq!(stat_i64(&report, "stat_l_sell_count"), 0, "金叉态不得卖出");
         assert_eq!(stat_i64(&report, "stat_halted"), 0);
@@ -1276,7 +1314,8 @@ mod tests {
         push_dip(&mut k, 8, 134.0, 1.0); // 翻死叉
         push_ramp(&mut k, 12, 126.0, 1.5); // 死叉态反弹: 高抛平多
         let mut strategy = ShannonTwoWayGridFutures::default();
-        let report = ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
+        let report =
+            ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
         assert!(stat_i64(&report, "stat_l_buy_count") >= 2, "回调段应低吸加仓");
         assert!(stat_i64(&report, "stat_l_sell_count") >= 1, "反弹段应高抛平多");
         assert_eq!(stat_i64(&report, "stat_halted"), 0);
@@ -1293,7 +1332,8 @@ mod tests {
         push_dip(&mut k, 8, 134.0, 1.0);
         push_ramp(&mut k, 12, 126.0, 1.5);
         let mut strategy = ShannonTwoWayGridFutures::default();
-        let report = ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
+        let report =
+            ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
         assert!(
             stat_f64(&report, "stat_l_sell_qty") <= stat_f64(&report, "stat_l_buy_qty") + 1e-9,
             "卖出量不得超过买入量"
@@ -1309,7 +1349,8 @@ mod tests {
         push_dip(&mut k, 12, 130.0, 2.0); // 深回调连续低吸
         let params = [("invest_amount", ConfigValue::Float(6_000.0))];
         let mut strategy = ShannonTwoWayGridFutures::default();
-        let report = ricow_engine::run_backtest(test_config(&params), balance(), &k, &mut strategy, false);
+        let report =
+            ricow_engine::run_backtest(test_config(&params), balance(), &k, &mut strategy, false);
         assert!(stat_i64(&report, "stat_l_buy_count") >= 1);
         let pos = stat_f64(&report, "stat_pos_long_final");
         assert!(pos * 130.0 <= 6_600.0, "多仓名义应受投入资金封顶: pos={pos}");
@@ -1332,7 +1373,8 @@ mod tests {
             ("atr_mult", ConfigValue::Float(200.0)),
         ];
         let mut strategy = ShannonTwoWayGridFutures::default();
-        let report = ricow_engine::run_backtest(test_config(&params), balance(), &k, &mut strategy, false);
+        let report =
+            ricow_engine::run_backtest(test_config(&params), balance(), &k, &mut strategy, false);
         assert_eq!(stat_i64(&report, "stat_halted"), 1, "崩盘应触发爆仓停机");
         assert!(stat_i64(&report, "stat_liq_count") >= 1, "应触发强平");
         assert_eq!(stat_f64(&report, "stat_pos_long_final"), 0.0, "强平后多仓应清零");
@@ -1345,7 +1387,8 @@ mod tests {
         push_ramp(&mut k, 30, 100.0, 1.0);
         push_dip(&mut k, 6, 130.0, 2.0);
         let mut strategy = ShannonTwoWayGridFutures::default();
-        let report = ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
+        let report =
+            ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut strategy, false);
         let mut s2 = ShannonTwoWayGridFutures::default();
         s2.state_restore(report.strategy_stats.clone());
         let report2 = ricow_engine::run_backtest(test_config(&[]), balance(), &k, &mut s2, false);

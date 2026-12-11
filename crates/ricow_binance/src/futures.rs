@@ -9,8 +9,9 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use futures::Stream;
 use ricow_core::{
-    Balance, CoreResult, Exchange, FundingIncome, Kline, Market, OrderAck, OrderBook,
-    OrderBookUpdate, OrderInfo, OrderRequest, OrderSide, OrderType, Position, TradeFee, UserEvent,
+    Balance, BookTicker, CoreError, CoreResult, Exchange, FundingIncome, Kline, Market, OrderAck,
+    OrderBook, OrderBookUpdate, OrderInfo, OrderRequest, OrderSide, OrderType, Position, TradeFee,
+    UserEvent,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -29,6 +30,24 @@ fn type_to_str(ot: OrderType) -> &'static str {
     match ot {
         OrderType::Limit => "LIMIT",
         OrderType::Market => "MARKET",
+    }
+}
+
+/// fapi 下单/换单响应 → `OrderAck` (REST 与 WS 响应同构, 单一解析口径)。
+fn order_ack_from_fapi(resp: &Value, req: &OrderRequest) -> OrderAck {
+    OrderAck {
+        exchange_order_id: resp["orderId"]
+            .as_i64()
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        client_order_id: resp["clientOrderId"].as_str().unwrap_or("").to_string(),
+        pair: req.pair.clone(),
+        side: req.side,
+        price: Decimal::from_str(resp["price"].as_str().unwrap_or("0")).unwrap_or_default(),
+        size: req.size,
+        filled_size: Decimal::from_str(resp["executedQty"].as_str().unwrap_or("0"))
+            .unwrap_or_default(),
+        status: status_from_bn(resp["status"].as_str().unwrap_or("NEW")),
     }
 }
 
@@ -154,6 +173,10 @@ impl BnFuturesExchange {
     ///
     /// 交易所"无需变更"类返回(`No need to change margin type` / `-4059 No need to change position side`)
     /// 按成功处理; 其他错误如实抛出(不吞)。
+    ///
+    /// v4 (TradFi): 设杠杆前先查 `leverageBracket` 上限 —— 超限**报错**绝不静默降杠杆
+    /// (策略仓位/爆仓距离估算全按配置值算, 悄悄改数比失败更危险)。
+    /// 上限查询本身失败 (环境不支持该端点) 只记日志继续, 由交易所侧拒绝兜底。
     pub async fn prepare(
         &self,
         symbol: &str,
@@ -161,7 +184,25 @@ impl BnFuturesExchange {
         hedge: bool,
         isolated: bool,
     ) -> CoreResult<()> {
-        self.client.set_leverage(symbol, leverage.max(1)).await?;
+        let leverage = leverage.max(1);
+        // v4 (TradFi): 下单前置签署 TradFi-Perps 协议 (账户级一次性, 幂等; 2026-12-11 demo 实测
+        // 未签署下 TradFi 单回 -4411)。失败只记日志 —— 普通加密账户/环境不支持该端点不应阻断启动,
+        // 真缺签署时下单会以 -4411 如实暴露。
+        if let Err(e) = self.client.sign_tradfi_perps_agreement().await {
+            tracing::debug!(target: "bn.futures", error = %e, "TradFi 协议签署未成功 (非 TradFi 账户属正常)");
+        }
+        match self.client.get_max_leverage(symbol).await {
+            Ok(Some(max)) if leverage > max => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "{symbol} 杠杆 {leverage}x 超过交易所上限 {max}x (TradFi 合约上限与普通合约不同) —— 请调低配置, 引擎不会静默降杠杆"
+                )));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(target: "bn.futures", error = %e, "leverageBracket 不可用, 杠杆上限交交易所判定");
+            }
+        }
+        self.client.set_leverage(symbol, leverage).await?;
         if let Err(e) = self.client.set_margin_type(symbol, isolated).await {
             if !is_benign_change_error(&e.to_string()) {
                 return Err(e);
@@ -253,23 +294,47 @@ impl Exchange for BnFuturesExchange {
                 position_side.as_deref(),
                 reduce_only,
                 Some(&req.client_order_id),
+                req.time_in_force,
             )
             .await?;
+        Ok(order_ack_from_fapi(&resp, &req))
+    }
 
-        Ok(OrderAck {
-            exchange_order_id: resp["orderId"]
-                .as_i64()
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-            client_order_id: resp["clientOrderId"].as_str().unwrap_or("").to_string(),
-            pair: req.pair.clone(),
-            side: req.side,
-            price: Decimal::from_str(resp["price"].as_str().unwrap_or("0")).unwrap_or_default(),
-            size: req.size,
-            filled_size: Decimal::from_str(resp["executedQty"].as_str().unwrap_or("0"))
-                .unwrap_or_default(),
-            status: status_from_bn(resp["status"].as_str().unwrap_or("NEW")),
-        })
+    /// v4: 时钟预检 skew → 签名 timestamp 偏移。只在**本机超前**方向校正
+    /// (滞后侧有 recvWindow 容差, 无需动); 额外 -200ms 保守余量。
+    fn apply_clock_skew(&self, skew_ms: i64) {
+        if skew_ms > 0 {
+            self.client.set_clock_offset_ms(-(skew_ms + 200));
+            tracing::info!(target: "bn.futures", skew_ms, "签名时间戳已按预检偏差校正");
+        }
+    }
+
+    /// 原子换单 (v4): 仅合约 WS `order.modify` 通道 (REST 无原子端点, 探针待确认)。
+    async fn replace_order(
+        &self,
+        req: &OrderRequest,
+        cancel_client_order_id: &str,
+    ) -> CoreResult<OrderAck> {
+        let quantity = format_dec(req.size);
+        let price = req.price.map(format_dec);
+        let position_side = fapi_position_side(req.position_side.as_deref());
+        let reduce_only = req.reduce_only && position_side.is_none();
+        let resp = self
+            .client
+            .replace_order(
+                &req.pair,
+                side_to_str(req.side),
+                type_to_str(req.order_type),
+                &quantity,
+                price.as_deref(),
+                position_side.as_deref(),
+                reduce_only,
+                Some(&req.client_order_id),
+                req.time_in_force,
+                cancel_client_order_id,
+            )
+            .await?;
+        Ok(order_ack_from_fapi(&resp, req))
     }
 
     async fn cancel_order(&self, pair: &str, order_id: &str) -> CoreResult<()> {
@@ -311,6 +376,14 @@ impl Exchange for BnFuturesExchange {
         pair: &str,
     ) -> CoreResult<Pin<Box<dyn Stream<Item = OrderBookUpdate> + Send>>> {
         self.client.subscribe_depth(pair).await
+    }
+
+    /// 合约 bookTicker (v4 行情提速): 实时顶价流, 引擎据此直读最优买卖价。
+    async fn subscribe_book_ticker(
+        &self,
+        pair: &str,
+    ) -> CoreResult<Pin<Box<dyn Stream<Item = BookTicker> + Send>>> {
+        self.client.subscribe_book_ticker(pair).await
     }
 
     async fn subscribe_user_events(

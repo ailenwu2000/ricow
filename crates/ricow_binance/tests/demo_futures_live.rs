@@ -85,7 +85,7 @@ async fn close_all_positions(c: &FuturesClient) {
             println!(
                 "  清理残留仓: {sym} amt={amt_str} → {side} {size} ({ps}, reduce_only={reduce})"
             );
-            let _ = c.place_order(sym, side, "MARKET", &size, None, ps_opt, reduce, None).await;
+            let _ = c.place_order(sym, side, "MARKET", &size, None, ps_opt, reduce, None, None).await;
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
     }
@@ -176,7 +176,7 @@ async fn demo_futures_oneway_roundtrip_multiple_pairs() {
 
         // 市价开多。
         let open = c
-            .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, None, false, None)
+            .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, None, false, None, None)
             .await
             .expect("市价开多失败");
         println!("  开多 OK orderId={}", open["orderId"]);
@@ -190,7 +190,7 @@ async fn demo_futures_oneway_roundtrip_multiple_pairs() {
 
         // 市价平多 (reduce_only, 反手 SELL 会开空 → 必须 reduceOnly=true)。
         let close = c
-            .place_order(symbol, "SELL", "MARKET", &amt.to_string(), None, None, true, None)
+            .place_order(symbol, "SELL", "MARKET", &amt.to_string(), None, None, true, None, None)
             .await
             .expect("市价平多失败");
         println!("  平多 OK orderId={}", close["orderId"]);
@@ -220,6 +220,7 @@ async fn demo_futures_oneway_roundtrip_multiple_pairs() {
             Some(&limit_price.to_string()),
             None,
             false,
+            None,
             None,
         )
         .await
@@ -279,7 +280,7 @@ async fn demo_futures_dual_position_both_sides() {
 
         // 同对同时开多 (LONG) + 开空 (SHORT)。
         let o1 = c
-            .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, Some("LONG"), false, None)
+            .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, Some("LONG"), false, None, None)
             .await
             .expect("dual 开多失败");
         println!("  开多 (LONG) OK orderId={}", o1["orderId"]);
@@ -292,6 +293,7 @@ async fn demo_futures_dual_position_both_sides() {
                 None,
                 Some("SHORT"),
                 false,
+                None,
                 None,
             )
             .await
@@ -324,6 +326,7 @@ async fn demo_futures_dual_position_both_sides() {
                 Some("LONG"),
                 false,
                 None,
+                None,
             )
             .await
             .expect("平 LONG 失败");
@@ -337,6 +340,7 @@ async fn demo_futures_dual_position_both_sides() {
                 None,
                 Some("SHORT"),
                 false,
+                None,
                 None,
             )
             .await
@@ -394,12 +398,12 @@ async fn demo_futures_liquidation_observation() {
 
     // 同时开多 (LONG) + 开空 (SHORT)。
     let o1 = c
-        .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, Some("LONG"), false, None)
+        .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, Some("LONG"), false, None, None)
         .await
         .expect("dual 开多失败");
     println!("  开多 (LONG) OK orderId={}", o1["orderId"]);
     let o2 = c
-        .place_order(symbol, "SELL", "MARKET", &qty.to_string(), None, Some("SHORT"), false, None)
+        .place_order(symbol, "SELL", "MARKET", &qty.to_string(), None, Some("SHORT"), false, None, None)
         .await
         .expect("dual 开空失败");
     println!("  开空 (SHORT) OK orderId={}", o2["orderId"]);

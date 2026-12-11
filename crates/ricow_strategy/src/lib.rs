@@ -33,7 +33,7 @@ pub use backtest::{BacktestContext, BacktestReport, HedgeSides};
 pub use config::{
     is_engine_channel_key, BacktestParams, BacktestToml, ConfigValue, StrategyConfig,
 };
-pub use context::{Context, DryRunContext, LiveContext};
+pub use context::{Context, DryRunContext, LiveContext, Prepared};
 pub use db::{
     Database, FillRecord, FillWithMode, OrderRecord, PnlSnapshotRecord, PositionRecord,
     PreviewRecord, SqlxResultExt, WebMessageRecord, WebSessionRecord, WEB_ROLE_ASSISTANT,

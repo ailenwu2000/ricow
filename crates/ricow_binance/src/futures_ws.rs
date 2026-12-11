@@ -50,6 +50,20 @@ impl FuturesClient {
         }
     }
 
+    /// 订阅合约实时最优价 (`<symbol>@bookTicker`, v4 行情提速; 守护逻辑与现货共用 `ws.rs`)。
+    pub async fn subscribe_book_ticker(
+        &self,
+        symbol: &str,
+    ) -> CoreResult<std::pin::Pin<Box<dyn Stream<Item = ricow_core::BookTicker> + Send>>> {
+        let stream_name = format!("{}@bookTicker", symbol.to_lowercase());
+        let ws_url = format!("{}/{stream_name}", self.ws_base());
+        let (tx, rx) = mpsc::channel::<ricow_core::BookTicker>(256);
+        tokio::spawn(async move {
+            crate::ws::run_book_ticker_ws(&ws_url, tx).await;
+        });
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+    }
+
     /// 订阅合约盘口 (增量 `depthUpdate`, 与现货共用合并实现)。
     pub async fn subscribe_depth(
         &self,

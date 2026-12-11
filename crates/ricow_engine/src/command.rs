@@ -1,5 +1,6 @@
 //! 命令分发: 组合 loader / market / backtest / keys 完成引擎动作。
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use std::future::Future;
@@ -9,13 +10,13 @@ use std::time::Duration;
 use chrono::Utc;
 use futures::{Stream, StreamExt};
 use ricow_core::{
-    Balance, CoreError, CoreResult, Exchange, Kline, Market, OrderAck, OrderFill, OrderRequest,
-    OrderSide, OrderStatus, OrderUpdate, Position, UserEvent,
+    Balance, CoreError, CoreResult, Exchange, Kline, Market, OrderAction, OrderAck, OrderFill,
+    OrderRequest, OrderSide, OrderStatus, OrderUpdate, Position, UserEvent,
 };
 use ricow_strategy::events;
 use ricow_strategy::{
-    is_owned, Context, Database, DryRunContext, LiveContext, OrderRecord,
-    PnlSnapshotRecord, PnlTracker, PositionRecord, Strategy, StrategyConfig,
+    is_owned, Context, Database, DryRunContext, LiveContext, OrderRecord, PnlSnapshotRecord,
+    PnlTracker, PositionRecord, Prepared, Strategy, StrategyConfig,
 };
 use rust_decimal::Decimal;
 
@@ -157,11 +158,158 @@ const RECONCILE_INTERVAL_SECS: u64 = 300;
 /// 防网格挂单空窗/重挂被无限期推迟。行情正常时心跳空转冗余 (策略自身幂等), 语义无损。
 const QUOTE_HEARTBEAT_SECS: u64 = 30;
 
-/// 实盘双流事件 (行情 / 用户数据流 / 停机信号 / 资金费对账 / 持仓对账 / 静默心跳 / 通知摘要)。
+/// v4 停机排空超时 (秒): 主循环退出后等在途异步下单结果回灌的上限。
+/// 超时未回的按「结果未知」逐笔进登记表 (与传输失败同口径, 收尾提示用户核对)。
+const ORDER_DRAIN_TIMEOUT_SECS: u64 = 5;
+
+/// v4 在途下单并发上限默认值 (策略 params `max_inflight_orders` 可覆盖)。
+/// 定位是**失控护栏** (防策略 bug 无限产单压垮连接), 不是交易所限流。
+const DEFAULT_MAX_INFLIGHT_ORDERS: usize = 16;
+
+/// 审核 F3: 在途满时排队队列的上限 —— 排队只推迟不拒绝, 无上限则失控产单会无界积压,
+/// 且陈旧订单会在价格早已移动后才提交 (做市场景比拒单更危险)。超限订单**本地拒单**
+/// (确定未发出, 经统一回灌通道以 Rejected ack 告知策略)。
+const MAX_QUEUED_ORDERS: usize = 64;
+
+/// 下单意图留底 (v4): spawn 提交任务前记录, 结果回灌时无论成败都可入账。
+#[derive(Debug, Clone)]
+struct OrderIntent {
+    cid: String,
+    pair: String,
+    side: OrderSide,
+    size: Decimal,
+}
+
+/// v4 回灌结果的来源 (决定事件流是否已由提交路径自记、以及往返采样口径)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderResultSource {
+    /// 后台任务提交: 发生交易所往返, 事件流由回灌处理器补记。
+    Submitted,
+    /// 撤单指令同步路径: `place_order` 内部已记事件流。
+    CancelSync,
+    /// 对齐/护栏本地拒单: `prepare_order` 已记事件流, 未走网络。
+    LocalReject,
+    /// 排队超限本地拒单 (审核 F3/复审 #3): 不经过 prepare_order 的事件出口,
+    /// 由回灌处理器补记 KIND_ORDER_REJECTED (拒单必须进事件流)。
+    QueueOverflow,
+}
+
+/// 后台提交任务回灌主循环的结果载荷 (`LiveEvent::OrderResult`)。
+struct OrderResultMsg {
+    intent: OrderIntent,
+    /// Ok = ack (含交易所侧拒单); Err = 传输失败 (结果未知)。
+    result: CoreResult<OrderAck>,
+    /// 提交往返 (µs): 计时在 spawn 任务内, 只覆盖交易所调用
+    /// (v4 口径: 不再含对齐/护栏本地开销)。
+    latency_us: u64,
+    source: OrderResultSource,
+}
+
+/// v4 异步下单提交器: 回灌通道 + 在途账本 + 超限排队。
+struct LiveSubmitter {
+    tx: tokio::sync::mpsc::UnboundedSender<OrderResultMsg>,
+    /// cid → 意图 (在途账本; 停机排空超时据此逐笔记「结果未知」)。
+    inflight: HashMap<String, OrderIntent>,
+    /// 在途上限满时的排队项 (已完成 prepare, 只待提交)。
+    queued: VecDeque<(Arc<dyn Exchange>, OrderRequest)>,
+    max_inflight: usize,
+    /// 停机排空态 (复审 #4): 置真后结果回灌只释放在途名额, **不再**补发排队订单。
+    draining: bool,
+}
+
+impl LiveSubmitter {
+    fn new(tx: tokio::sync::mpsc::UnboundedSender<OrderResultMsg>, max_inflight: usize) -> Self {
+        Self { tx, inflight: HashMap::new(), queued: VecDeque::new(), max_inflight, draining: false }
+    }
+
+    /// 提交已准备的订单: 有在途名额 → spawn 后台提交; 无名额 → 排队 (结果回灌后 drain);
+    /// 排队也满 → 本地拒单回灌 (审核 F3: 失控护栏不允许无界积压)。
+    fn enqueue(&mut self, exchange: Arc<dyn Exchange>, req: OrderRequest) {
+        if self.inflight.len() >= self.max_inflight {
+            if self.queued.len() >= MAX_QUEUED_ORDERS {
+                tracing::warn!(
+                    target: "engine", cid = %req.client_order_id, cap = MAX_QUEUED_ORDERS,
+                    "在途排队已满, 订单未提交 (本地拒单)"
+                );
+                let ack = OrderAck {
+                    exchange_order_id: String::new(),
+                    client_order_id: req.client_order_id.clone(),
+                    pair: req.pair.clone(),
+                    side: req.side,
+                    price: req.price.unwrap_or(Decimal::ZERO),
+                    size: req.size,
+                    filled_size: Decimal::ZERO,
+                    status: OrderStatus::Rejected,
+                };
+                let intent = OrderIntent {
+                    cid: ack.client_order_id.clone(),
+                    pair: ack.pair.clone(),
+                    side: ack.side,
+                    size: ack.size,
+                };
+                let _ = self.tx.send(OrderResultMsg {
+                    intent,
+                    result: Ok(ack),
+                    latency_us: 0,
+                    source: OrderResultSource::QueueOverflow,
+                });
+                return;
+            }
+            self.queued.push_back((exchange, req));
+            return;
+        }
+        let intent = OrderIntent {
+            cid: req.client_order_id.clone(),
+            pair: req.pair.clone(),
+            side: req.side,
+            size: req.size,
+        };
+        self.inflight.insert(intent.cid.clone(), intent.clone());
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let t = std::time::Instant::now();
+            // v4: Replace 走原子换单单出口 (仅合约 WS order.modify 实现; 其余默认报错, 不拆两步)
+            let result = match req.action {
+                ricow_core::OrderAction::Replace => match req.replace.as_ref() {
+                    Some(rp) => exchange.replace_order(&req, &rp.cancel_client_order_id).await,
+                    None => Err(ricow_core::CoreError::InvalidArgument(
+                        "Replace 缺少待撤旧单号".into(),
+                    )),
+                },
+                _ => exchange.place_order(req).await,
+            };
+            let _ = tx.send(OrderResultMsg {
+                intent,
+                result,
+                latency_us: t.elapsed().as_micros() as u64,
+                source: OrderResultSource::Submitted,
+            });
+        });
+    }
+
+    /// 一条结果回灌后: 释放在途名额并 drain 排队 (保持提交管道满载)。
+    /// 停机排空态例外 (复审 #4): 只释名额不补发 —— 停机语义 = 不再向交易所提交新订单,
+    /// 剩余排队项由排空收尾统一清空留痕。
+    fn on_result_arrived(&mut self, cid: &str) {
+        self.inflight.remove(cid);
+        if self.draining {
+            return;
+        }
+        if let Some((ex, req)) = self.queued.pop_front() {
+            self.enqueue(ex, req);
+        }
+    }
+}
+
+/// 实盘双流事件 (行情 / 用户数据流 / 停机信号 / 资金费对账 / 持仓对账 / 静默心跳 / 通知摘要 / 异步下单结果)。
 enum LiveEvent {
     Stop(Option<StopRequest>),
     Quote(Option<ricow_core::OrderBookUpdate>),
+    /// v4 行情提速: bookTicker 实时顶价帧 (None = 流结束, 降级为仅盘口流, 不停机)。
+    BookTick(Option<ricow_core::BookTicker>),
     User(Option<UserEvent>),
+    /// v4 主循环异步化: 后台下单结果回灌 (登记/落库/拒单回传/乐观持仓更新统一在此处置)。
+    OrderResult(OrderResultMsg),
     /// 资金费增量拉取 (014 FR-003): 不驱动策略 tick, 只对账落库。
     Funding,
     /// 行情健康巡检 (审计 H-4): 行情超过 [`QUOTE_STALE_SECS`] 无帧时 error 告警。
@@ -575,15 +723,18 @@ async fn persist_position(
 }
 
 /// 034 事件驱动决策 (dry-run): 下单出口 (on_tick 与 on_fill 返回的订单共用)。
-/// 只提交 + 拒单回传 + 落库, **不** drain 撮合成交 —— 调用方在合适时点 drain 并派发。
+/// 只提交 + 落库 + **收集**拒单回传, **不** drain 撮合成交 —— 调用方在合适时点 drain 并派发。
+///
+/// v4 接口对齐: `on_order_update` 不再同步回调, 返回的 updates 由调用方**延迟一拍**回灌
+/// (与实盘异步提交时序一致: 策略在下一拍才看到 ack, 而非产单当拍)。
 async fn submit_orders_dry(
     ctx: &mut DryRunContext,
-    strategy: &mut dyn Strategy,
     orders: Vec<OrderRequest>,
     outcome: &mut RunOutcome,
     db: Option<&Database>,
     strategy_name: &str,
-) {
+) -> Vec<OrderUpdate> {
+    let mut updates = Vec::new();
     for req in orders {
         outcome.orders_submitted += 1;
         match ctx.place_order(req) {
@@ -591,12 +742,12 @@ async fn submit_orders_dry(
                 // 风控/参数对齐拒单: 与"下单失败"区分计数 (策略循环不中断)
                 // 026 时点① 只记**已提交**的单 —— 拒单未到交易所, 不产生订单行
                 outcome.rejections += 1;
-                // 审计 #3: 拒单回传给策略。
-                strategy.on_order_update(ctx, ack.to_update(Utc::now()));
+                // 审计 #3: 拒单回传给策略 (v4: 经队列延迟一拍, 见 run_dry_run)。
+                updates.push(ack.to_update(Utc::now()));
             }
             Ok(ack) => {
                 if ack.status == OrderStatus::Cancelled {
-                    strategy.on_order_update(ctx, ack.to_update(Utc::now()));
+                    updates.push(ack.to_update(Utc::now()));
                 }
                 if let Some(db) = db {
                     persist_order_ack(db, outcome, strategy_name, &ack, RunMode::DryRun).await;
@@ -611,6 +762,7 @@ async fn submit_orders_dry(
             }
         }
     }
+    updates
 }
 
 /// 034 事件驱动决策 (dry-run): 单笔成交的完整处置 + on_fill 后续订单的有界递归。
@@ -629,6 +781,8 @@ fn handle_dry_fill<'a>(
     notifier: Option<&'a Notifier>,
     strategy_name: &'a str,
     pair: &'a str,
+    // v4: 拒单回传进队列延迟一拍 (与 run_dry_run 主循环同一时序口径)。
+    pending_updates: &'a mut Vec<OrderUpdate>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         if depth > crate::backtest_runner::MAX_FILL_DECISION_DEPTH {
@@ -685,7 +839,7 @@ fn handle_dry_fill<'a>(
         if follow_ups.is_empty() {
             return;
         }
-        submit_orders_dry(ctx, strategy, follow_ups, outcome, db, strategy_name).await;
+        pending_updates.extend(submit_orders_dry(ctx, follow_ups, outcome, db, strategy_name).await);
         let next_fills = ctx.drain_fills();
         for f in next_fills {
             handle_dry_fill(
@@ -698,6 +852,7 @@ fn handle_dry_fill<'a>(
                 notifier,
                 strategy_name,
                 pair,
+                pending_updates,
             )
             .await;
         }
@@ -705,27 +860,20 @@ fn handle_dry_fill<'a>(
 }
 
 /// 035 实盘决策 tick 的共用出口 (Quote 与 Heartbeat 共用, FR-002):
-/// on_tick 产单 → 提交 (计数/落库/拒单回传) → 下单即成交则立刻对齐本地快照 (016 FR-B)。
-#[allow(clippy::too_many_arguments)] // 与 refresh_positions 同口径, 参数聚合另行立项
+/// on_tick 产单 → v4 异步提交 (结果经 `LiveEvent::OrderResult` 回灌统一处置)。
+#[allow(clippy::too_many_arguments)] // 与 handle_order_result 同形态, 参数聚合另行立项
 async fn live_decision_tick(
     ctx: &mut LiveContext,
     strategy: &mut dyn Strategy,
     outcome: &mut RunOutcome,
-    db: Option<&Database>,
     strategy_name: &str,
-    mode: RunMode,
-    exchange: &Arc<dyn Exchange>,
-    market: &Market,
-    pair: &str,
-    is_futures: bool,
-    liq_warn_threshold: f64,
     notifier: Option<&Notifier>,
     // 042: 停摆通知阈值 (`notify_stall_bars`); 策略 `stat_stall_bars` ≥ 阈值时派发一次 stall 通知
     notify_stall_bars: u64,
     // 037 P0-B: 会话内订单登记 (旁路观测, 与交易路径同出口推进)。
     registry: &mut OrderRegistry,
-    // 038 P1-F: 下单往返耗时样本 (微秒)。
-    order_latency_us: &mut Vec<u64>,
+    // v4: 异步提交器 (回灌通道 + 在途账本)。
+    submitter: &mut LiveSubmitter,
 ) {
     let orders = strategy.on_tick(ctx);
     // 042: 策略停机/停摆状态量通知 (notify_once 去重, 每 tick 重复调用安全)
@@ -739,60 +887,81 @@ async fn live_decision_tick(
             }
         }
     }
-    let mut any_filled = false;
+    submit_orders_live(ctx, orders, outcome, strategy_name, registry, submitter);
+}
+
+/// v4 实盘下单提交出口 (on_tick 与 on_fill 产单共用):
+/// - 撤单指令 (`CancelPending`) 保持**同步**路径 —— 归属撤单 (`cancel_owned_orders`
+///   只撤本实例前缀单, 禁用 cancelAll, v4 拍板); 结果仍经 `OrderResult` 通道统一登记。
+/// - 其余订单: `prepare_order` (cid 打戳/对齐/护栏, 无网络) → spawn 后台提交。
+///   主循环不再被下单往返阻塞 —— 慢下单期间 ticks 照常推进 (量化验收项)。
+fn submit_orders_live(
+    ctx: &mut LiveContext,
+    orders: Vec<OrderRequest>,
+    outcome: &mut RunOutcome,
+    strategy_name: &str,
+    registry: &mut OrderRegistry,
+    submitter: &mut LiveSubmitter,
+) {
     for req in orders {
         outcome.orders_submitted += 1;
-        // 037 P0-B: 在 `place_order` 消耗 req 之前留一份"提交意图" —— 传输失败时
-        // 拿不到任何 ack, 只有这份留底能告诉用户"当时想下的是什么单"。
-        let (req_cid, req_pair, req_side, req_size) =
-            (req.client_order_id.clone(), req.pair.clone(), req.side, req.size);
         let now_ms = Utc::now().timestamp_millis();
-        // 038 P1-F: 计时 REST 往返 —— 唯一能反映"交易所侧到底多慢"的地方。
-        // 失败(传输错误)的调用同样计入 (走 Err 分支也是真实等待)。
-        let t_place = std::time::Instant::now();
-        let placed = ctx.place_order(req);
-        order_latency_us.push(t_place.elapsed().as_micros() as u64);
-        match placed {
-            Ok(ack) => {
-                if ack.client_order_id.is_empty() && ack.status == OrderStatus::Cancelled {
-                    // 撤单指令 (OrderAction::CancelPending): 语义 = 撤销本实例**全部**挂单,
-                    // 但不回传单号 → 登记表整体归零, 免得收尾把它们误报成"仍在挂单"。
-                    let n = registry.mark_all_canceled(now_ms);
-                    if n > 0 {
-                        tracing::info!(
-                            target: "engine", name = %strategy_name,
-                            "撤单指令: 登记表中 {} 笔在途订单标记为已撤", n
-                        );
-                    }
-                } else if registry.record_ack(&ack, now_ms) == Some(RecordVerdict::DuplicateLive) {
-                    tracing::warn!(
-                        target: "engine", name = %strategy_name,
-                        client_order_id = %ack.client_order_id,
-                        "重复单号: 该单号仍有未了结订单时被再次提交 (策略侧 bug 信号)"
-                    );
-                }
-                if ack.status == OrderStatus::Rejected {
-                    outcome.rejections += 1;
-                    strategy.on_order_update(ctx, ack.to_update(Utc::now()));
-                } else {
-                    // 026 时点①: 委托价/委托量在提交时落库
-                    if ack.status == OrderStatus::Cancelled {
-                        strategy.on_order_update(ctx, ack.to_update(Utc::now()));
-                    }
-                    if let Some(db) = db {
-                        persist_order_ack(db, outcome, strategy_name, &ack, mode).await;
-                    }
-                    if ack.filled_size > Decimal::ZERO {
-                        any_filled = true;
-                    }
-                }
+        if req.action == OrderAction::CancelPending {
+            // 留底在 place_order 消耗 req 之前取 (传输失败时只有这份能指认"当时想撤什么")。
+            let intent = OrderIntent {
+                cid: req.client_order_id.clone(),
+                pair: req.pair.clone(),
+                side: req.side,
+                size: req.size,
+            };
+            let t = std::time::Instant::now();
+            let placed = ctx.place_order(req);
+            let _ = submitter.tx.send(OrderResultMsg {
+                intent,
+                result: placed,
+                latency_us: t.elapsed().as_micros() as u64,
+                source: OrderResultSource::CancelSync,
+            });
+            continue;
+        }
+        // 留底在 prepare_order 消耗 req 之前取 (与 037 P0-B 口径一致: 策略侧原始单号)。
+        let intent = OrderIntent {
+            cid: req.client_order_id.clone(),
+            pair: req.pair.clone(),
+            side: req.side,
+            size: req.size,
+        };
+        match ctx.prepare_order(req) {
+            Prepared::Ready(exchange, req) => submitter.enqueue(exchange, req),
+            Prepared::Rejected(ack) => {
+                // 对齐/护栏拒单: 无需网络, 但同样延迟一拍经统一通道回灌
+                // (与实盘异步时序一致: 策略在 ack 到达前不会看到 on_order_update)。
+                let intent = OrderIntent {
+                    cid: ack.client_order_id.clone(),
+                    pair: ack.pair.clone(),
+                    side: ack.side,
+                    size: ack.size,
+                };
+                let _ = submitter.tx.send(OrderResultMsg {
+                    intent,
+                    result: Ok(ack),
+                    latency_us: 0,
+                    source: OrderResultSource::LocalReject,
+                });
             }
-            Err(e) => {
+            Prepared::Failed(e) => {
+                // 本地配置错误 (未知 exchange 前缀): 与原同步路径 Err 分支同口径 ——
+                // 按「结果未知」入账 (保守: 绝不声称"一定没提交")。
                 outcome.order_errors += 1;
                 let msg = e.to_string();
-                // 037 P0-B: 传输层失败 = **结果未知** —— 交易所可能已收到并挂单。
-                // 如实登记并在收尾提示用户核对 (此前这里是静默的, 只能靠运气)。
-                registry.record_unknown(&req_cid, &req_pair, req_side, req_size, &msg, now_ms);
+                registry.record_unknown(
+                    &intent.cid,
+                    &intent.pair,
+                    intent.side,
+                    intent.size,
+                    &msg,
+                    now_ms,
+                );
                 tracing::error!(
                     target: "engine", name = %strategy_name,
                     "下单失败(结果未知, 请核对交易所): {msg}"
@@ -801,23 +970,157 @@ async fn live_decision_tick(
             }
         }
     }
-    // 下单即有成交 → 立刻对齐本地快照 (016 FR-B): 成交回写走用户流有延迟, 期间策略会按陈旧
-    // 持仓/现金重复下单 (demo 实测: 1.4s 内同价同量 3 次 → 2 成交 + 1 次资金不足报错)。
-    if any_filled {
-        let refreshed = refresh_positions(
-            exchange,
-            market,
-            pair,
-            ctx,
-            is_futures,
-            strategy_name,
-            liq_warn_threshold,
-            notifier,
-        )
-        .await;
-        // 026 时点④: 只落**查到的事实**; None = 查询失败 → 不落库 (不拿陈旧快照冒充现状)
-        if let (Some(db), Some(positions)) = (db, refreshed) {
-            persist_position(db, outcome, strategy_name, pair, &positions, mode).await;
+}
+
+/// v4 OrderResult 回灌处置 (主循环与停机排空共用): 登记 → 计数 → 落库 → 拒单回传 →
+/// ack 即时成交乐观更新本地持仓 (替代旧同步 `refresh_positions`; 用户流与周期 Reconcile 仍是权威)。
+#[allow(clippy::too_many_arguments)] // 与 live_decision_tick 同形态, 参数聚合另行立项
+async fn handle_order_result(
+    msg: OrderResultMsg,
+    ctx: &mut LiveContext,
+    strategy: &mut dyn Strategy,
+    outcome: &mut RunOutcome,
+    db: Option<&Database>,
+    strategy_name: &str,
+    mode: RunMode,
+    exchange: &Arc<dyn Exchange>,
+    market: &Market,
+    pair: &str,
+    is_futures: bool,
+    hedge: bool,
+    liq_warn_threshold: f64,
+    notifier: Option<&Notifier>,
+    registry: &mut OrderRegistry,
+    order_latency_us: &mut Vec<u64>,
+    submitter: &mut LiveSubmitter,
+) {
+    let now_ms = Utc::now().timestamp_millis();
+    // 先释放在途名额并 drain 排队 (提交管道保持满载)。
+    submitter.on_result_arrived(&msg.intent.cid);
+    // 038 P1-F 口径变更 (v4): 统计**真实走交易所**的往返 (下单 + 归属撤单); 本地拒单无网络不计样本。
+    if !matches!(msg.source, OrderResultSource::LocalReject | OrderResultSource::QueueOverflow) {
+        order_latency_us.push(msg.latency_us);
+    }
+    if msg.source == OrderResultSource::Submitted {
+        // 异步路径绕过了 `place_order`, 事件流在此补记 (与同步路径逐字同口径)。
+        match &msg.result {
+            Ok(ack) => ctx.emit_order_placed(ack),
+            Err(e) => ctx.emit_submit_failed(&format!("下单请求失败: {e}")),
+        }
+    }
+    match msg.result {
+        Ok(ack) => {
+            if ack.client_order_id.is_empty() && ack.status == OrderStatus::Cancelled {
+                // 撤单指令 (OrderAction::CancelPending): 语义 = 撤销本实例**全部**挂单,
+                // 但不回传单号 → 登记表整体归零, 免得收尾把它们误报成"仍在挂单"。
+                let n = registry.mark_all_canceled(now_ms);
+                if n > 0 {
+                    tracing::info!(
+                        target: "engine", name = %strategy_name,
+                        "撤单指令: 登记表中 {} 笔在途订单标记为已撤", n
+                    );
+                }
+            } else if registry.record_ack(&ack, now_ms) == Some(RecordVerdict::DuplicateLive) {
+                tracing::warn!(
+                    target: "engine", name = %strategy_name,
+                    client_order_id = %ack.client_order_id,
+                    "重复单号: 该单号仍有未了结订单时被再次提交 (策略侧 bug 信号)"
+                );
+            }
+            if ack.status == OrderStatus::Rejected {
+                outcome.rejections += 1;
+                // 复审 #3: 排队超限拒单不经过 prepare_order 的事件出口, 在此补记
+                // KIND_ORDER_REJECTED —— 拒单必须进事件流 (与对齐/护栏拒单同口径)。
+                if msg.source == OrderResultSource::QueueOverflow {
+                    ctx.emit_order_rejected(
+                        &ack.pair,
+                        ack.side,
+                        ack.size,
+                        "排队超限 (在途与排队均满), 订单未提交",
+                    );
+                }
+                strategy.on_order_update(ctx, ack.to_update(Utc::now()));
+            } else {
+                // 026 时点①: 委托价/委托量在提交时落库
+                if ack.status == OrderStatus::Cancelled {
+                    strategy.on_order_update(ctx, ack.to_update(Utc::now()));
+                }
+                if let Some(db) = db {
+                    persist_order_ack(db, outcome, strategy_name, &ack, mode).await;
+                }
+                if ack.filled_size > Decimal::ZERO {
+                    // 下单即有成交 → 立刻对齐本地快照 (016 FR-B): v4 改为**乐观推进**
+                    // (旧同步 REST 刷新阻塞主循环, 是本次改造要消灭的瓶颈)。
+                    // hedge / 现货: ack 推导不出两侧仓与现金腿 → 回退 REST 刷新 (低频路径, 保正确)。
+                    let optimistic = if is_futures && !hedge {
+                        ctx.apply_ack_fill(&ack.pair, ack.side, ack.filled_size, ack.price)
+                    } else {
+                        None
+                    };
+                    match optimistic {
+                        Some(positions) => {
+                            if let Some(db) = db {
+                                persist_position(
+                                    db, outcome, strategy_name, pair, &positions, mode,
+                                )
+                                .await;
+                            }
+                        }
+                        None => {
+                            let refreshed = refresh_positions(
+                                exchange,
+                                market,
+                                pair,
+                                ctx,
+                                is_futures,
+                                strategy_name,
+                                liq_warn_threshold,
+                                notifier,
+                            )
+                            .await;
+                            // 026 时点④: 只落**查到的事实**; None = 查询失败 → 不落库
+                            if let (Some(db), Some(positions)) = (db, refreshed) {
+                                persist_position(
+                                    db,
+                                    outcome,
+                                    strategy_name,
+                                    pair,
+                                    &positions,
+                                    mode,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            outcome.order_errors += 1;
+            let emsg = e.to_string();
+            let intent = &msg.intent;
+            if matches!(e, CoreError::InvalidArgument(_)) {
+                // 审核 F6: 本地能力/参数拒绝 = **确定未发出** (交易所侧不可能有这张单) ——
+                // 不记「结果未知」、不提示核对交易所 (旧单未被撤的事实也不该被幻影未知掩盖)。
+                tracing::error!(target: "engine", name = %strategy_name, "下单未提交(本地拒绝): {emsg}");
+                outcome.last_error = Some(format!("下单未提交: {emsg}"));
+            } else {
+                // 037 P0-B: 传输层失败 = **结果未知** —— 交易所可能已收到并挂单。
+                // 如实登记并在收尾提示用户核对 (此前这里是静默的, 只能靠运气)。
+                registry.record_unknown(
+                    &intent.cid,
+                    &intent.pair,
+                    intent.side,
+                    intent.size,
+                    &emsg,
+                    now_ms,
+                );
+                tracing::error!(
+                    target: "engine", name = %strategy_name,
+                    "下单失败(结果未知, 请核对交易所): {emsg}"
+                );
+                outcome.last_error = Some(format!("下单失败: {emsg}"));
+            }
         }
     }
 }
@@ -1007,6 +1310,8 @@ impl Engine {
         tracing::info!(target: "engine", name = %config.name, pair = %pair, "dry run started");
 
         let mut outcome = RunOutcome::default();
+        // v4 接口对齐: dry-run 的 ack 延迟一拍回灌 (与实盘异步提交时序一致) —— 待回灌队列。
+        let mut pending_updates: Vec<OrderUpdate> = Vec::new();
 
         loop {
             let update = match stop.as_mut() {
@@ -1039,16 +1344,15 @@ impl Engine {
                 ctx.tick_kline(&pair, px, chrono::Utc::now().timestamp_millis());
             }
 
+            // v4: 先回灌上一拍的 ack (策略在新决策前看到拒单, 与实盘"OrderResult 先于下一拍决策"一致)。
+            for upd in pending_updates.drain(..) {
+                strategy.on_order_update(&mut ctx, upd);
+            }
+
             let orders = strategy.on_tick(&mut ctx);
-            submit_orders_dry(
-                &mut ctx,
-                strategy.as_mut(),
-                orders,
-                &mut outcome,
-                db,
-                &strategy_name,
-            )
-            .await;
+            let updates =
+                submit_orders_dry(&mut ctx, orders, &mut outcome, db, &strategy_name).await;
+            pending_updates.extend(updates);
 
             let fills = ctx.drain_fills();
             for fill in fills {
@@ -1063,11 +1367,16 @@ impl Engine {
                     notifier.as_ref(),
                     &strategy_name,
                     &pair,
+                    &mut pending_updates,
                 )
                 .await;
             }
         }
 
+        // v4: 停机清理前先回灌残留 ack (最后一拍的拒单不丢 —— 策略清理逻辑可能依赖)。
+        for upd in pending_updates.drain(..) {
+            strategy.on_order_update(&mut ctx, upd);
+        }
         // 停机清理: 策略实现了 on_stop 才会调 (是否实现由脚本决定, 引擎不虚构清理行为)
         outcome.on_stop_implemented = strategy.has_on_stop();
         strategy.on_stop(&mut ctx);
@@ -1443,6 +1752,35 @@ impl Engine {
         }
 
         let mut quote_stream = market::subscribe_orderbook(&exchange, &pair).await?;
+        // v4 coalesce: 流重泵入本地通道 —— 处理一帧后 `try_recv` 排空已到达的陈旧帧,
+        // 决策永远基于最新盘口 (select! 直接持流时无法非阻塞排水)。
+        let (qtx, mut qrx) = tokio::sync::mpsc::channel::<ricow_core::OrderBookUpdate>(256);
+        tokio::spawn(async move {
+            while let Some(u) = quote_stream.next().await {
+                if qtx.send(u).await.is_err() {
+                    break;
+                }
+            }
+        });
+        // v4 行情提速: bookTicker 实时顶价 (市场不支持/订阅失败 → 只跑盘口流, 不影响正确性)。
+        let mut book_rx: Option<tokio::sync::mpsc::Receiver<ricow_core::BookTicker>> =
+            match exchange.subscribe_book_ticker(&pair).await {
+                Ok(mut s) => {
+                    let (btx, brx) = tokio::sync::mpsc::channel::<ricow_core::BookTicker>(256);
+                    tokio::spawn(async move {
+                        while let Some(b) = s.next().await {
+                            if btx.send(b).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    Some(brx)
+                }
+                Err(e) => {
+                    tracing::debug!(target: "engine", error = %e, "bookTicker 不可用, 沿用盘口流");
+                    None
+                }
+            };
         // #014: 订阅失败退避重试一次 —— 首启常撞瞬时 DNS/代理抖动(约 30s 内自愈),
         // 失败即退是正确的安全行为, 但零重试 + glibc 原文报错让一次抖动变成一次假故障。
         let mut user_stream = match exchange.subscribe_user_events().await {
@@ -1487,6 +1825,17 @@ impl Engine {
         // 下单往返耗时样本 (038 P1-F): 微秒; 只在**走交易所**的路径上有意义 (Dry Run 是虚拟撮合)。
         // 纯内存追加, 无 IO —— 与 registry 同属旁路观测, 不给交易路径增阻塞面。
         let mut order_latency_us: Vec<u64> = Vec::new();
+        // v4 观测: 决策端到端样本 (行情帧到达 → on_tick 完成, 微秒)。
+        // 与下单往返分列 —— 混在一起会让"提交提速"被决策开销掩盖。
+        let mut decision_latency_us: Vec<u64> = Vec::new();
+        // v4 主循环异步化: 异步下单提交器 (后台任务结果经 OrderResult 回灌主循环)。
+        let (order_tx, mut order_rx) =
+            tokio::sync::mpsc::unbounded_channel::<OrderResultMsg>();
+        let max_inflight = config
+            .get_f64("max_inflight_orders")
+            .unwrap_or(DEFAULT_MAX_INFLIGHT_ORDERS as f64)
+            .max(1.0) as usize;
+        let mut submitter = LiveSubmitter::new(order_tx, max_inflight);
         // 035: 行情静默期兜底心跳 (首拍即触发, 由 orderbook 为空守卫拦下, 见 Heartbeat 分支)
         let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(QUOTE_HEARTBEAT_SECS));
         heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1525,8 +1874,16 @@ impl Engine {
                     }),
                     // 042: 摘要心跳优先于行情 —— biased 下行情流 (100ms) 恒就绪会饿死排后的分支
                     _ = summary_tick.tick(), if notify_heartbeat_on => LiveEvent::SummaryTick,
-                    upd = quote_stream.next() => LiveEvent::Quote(upd),
+                    upd = qrx.recv() => LiveEvent::Quote(upd),
+                    bt = async {
+                        match book_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending::<Option<ricow_core::BookTicker>>().await,
+                        }
+                    } => LiveEvent::BookTick(bt),
                     ev = user_stream.next() => LiveEvent::User(ev),
+                    // v4: 异步下单结果回灌 (tx 由主循环持有, recv 不会返回 None)。
+                    msg = order_rx.recv() => LiveEvent::OrderResult(msg.expect("下单结果通道不应关闭")),
                     _ = funding_tick.tick() => LiveEvent::Funding,
                     _ = watchdog_tick.tick() => LiveEvent::Watchdog,
                     _ = reconcile_tick.tick() => LiveEvent::Reconcile,
@@ -1535,8 +1892,15 @@ impl Engine {
                 None => tokio::select! {
                     biased;
                     _ = summary_tick.tick(), if notify_heartbeat_on => LiveEvent::SummaryTick,
-                    upd = quote_stream.next() => LiveEvent::Quote(upd),
+                    upd = qrx.recv() => LiveEvent::Quote(upd),
+                    bt = async {
+                        match book_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending::<Option<ricow_core::BookTicker>>().await,
+                        }
+                    } => LiveEvent::BookTick(bt),
                     ev = user_stream.next() => LiveEvent::User(ev),
+                    msg = order_rx.recv() => LiveEvent::OrderResult(msg.expect("下单结果通道不应关闭")),
                     _ = funding_tick.tick() => LiveEvent::Funding,
                     _ = watchdog_tick.tick() => LiveEvent::Watchdog,
                     _ = reconcile_tick.tick() => LiveEvent::Reconcile,
@@ -1554,6 +1918,29 @@ impl Engine {
                         None => outcome.stop_reason = Some(StopReason::Requested),
                     }
                     break;
+                }
+                LiveEvent::OrderResult(msg) => {
+                    // v4: 异步下单结果统一处置 (登记/落库/拒单回传/乐观持仓更新)。
+                    handle_order_result(
+                        msg,
+                        &mut ctx,
+                        strategy.as_mut(),
+                        &mut outcome,
+                        db,
+                        &strategy_name,
+                        mode,
+                        &exchange,
+                        &market,
+                        &pair,
+                        is_futures,
+                        hedge,
+                        liq_warn_threshold,
+                        notifier.as_ref(),
+                        &mut registry,
+                        &mut order_latency_us,
+                        &mut submitter,
+                    )
+                    .await;
                 }
                 LiveEvent::Funding => {
                     if is_futures {
@@ -1628,35 +2015,57 @@ impl Engine {
                     break;
                 }
                 LiveEvent::Quote(Some(update)) => {
+                    // v4: 决策延迟计时起点 = 帧到达主循环 (不含 WS→主循环的通道排队)。
+                    let t_frame = std::time::Instant::now();
                     last_quote_at = std::time::Instant::now();
                     quote_stale_reported = false;
-                    let ob = market::to_orderbook(update);
-                    ctx.update_orderbook(&pair, ob);
+                    // v4 coalesce: 先应用本帧, 再 `try_recv` 排空已到达的后续盘口帧 ——
+                    // 增量语义**不能丢帧**, 全部合并进盘口后只触发一次决策 (决策永远用最新价)。
+                    let mut upd = update;
+                    loop {
+                        let ob = market::to_orderbook(upd);
+                        ctx.update_orderbook(&pair, ob);
+                        match qrx.try_recv() {
+                            Ok(next) => upd = next,
+                            Err(_) => break,
+                        }
+                    }
                     outcome.ticks += 1;
                     // 030: 用最新价刷新"当前未收盘"K 线 —— 这是实盘侧 ctx:klines 从空到有的来源。
                     if let Some(px) = ctx.price(&pair) {
                         ctx.tick_kline(&pair, px, chrono::Utc::now().timestamp_millis());
                     }
 
-                    // 035: 决策出口与心跳共用 (FR-002); 037/038 登记与延迟计时已并入共用出口。
+                    // 035: 决策出口与心跳共用 (FR-002); v4: 产单经异步提交器回灌。
                     live_decision_tick(
                         &mut ctx,
                         &mut *strategy,
                         &mut outcome,
-                        db,
                         &strategy_name,
-                        mode,
-                        &exchange,
-                        &market,
-                        &pair,
-                        is_futures,
-                        liq_warn_threshold,
                         notifier.as_ref(),
                         notify_stall_bars,
                         &mut registry,
-                        &mut order_latency_us,
+                        &mut submitter,
                     )
                     .await;
+                    decision_latency_us.push(t_frame.elapsed().as_micros() as u64);
+                }
+                LiveEvent::BookTick(None) => {
+                    // bookTicker 流结束 (守护层理论不退出; 真退出只降级, 不停机 —— 盘口流仍是权威)
+                    if book_rx.is_some() {
+                        tracing::warn!(target: "engine", name = %strategy_name, "bookTicker 流结束, 降级为仅盘口流");
+                    }
+                    book_rx = None;
+                }
+                LiveEvent::BookTick(Some(bt)) => {
+                    // coalesce: 顶价帧是完整快照语义, 排空陈旧帧只保留最新一帧
+                    let mut latest = bt;
+                    if let Some(rx) = book_rx.as_mut() {
+                        while let Ok(next) = rx.try_recv() {
+                            latest = next;
+                        }
+                    }
+                    ctx.set_best_prices(&pair, latest.bid_price, latest.ask_price, latest.event_ms);
                 }
                 LiveEvent::Heartbeat => {
                     // 035 FR-003: 静默期兜底 —— 用最后一次 orderbook 决策, 不虚构行情事实。
@@ -1669,18 +2078,11 @@ impl Engine {
                         &mut ctx,
                         &mut *strategy,
                         &mut outcome,
-                        db,
                         &strategy_name,
-                        mode,
-                        &exchange,
-                        &market,
-                        &pair,
-                        is_futures,
-                        liq_warn_threshold,
                         notifier.as_ref(),
                         notify_stall_bars,
                         &mut registry,
-                        &mut order_latency_us,
+                        &mut submitter,
                     )
                     .await;
                 }
@@ -1764,37 +2166,16 @@ impl Engine {
                         .await;
                         // 034 事件驱动: on_fill 返回的订单立即提交 (实盘新成交经用户流
                         // 再次触发 on_fill, 天然闭环, 无需本地递归)。
-                        for req in strategy.on_fill(&mut ctx, fill) {
-                            outcome.orders_submitted += 1;
-                            match ctx.place_order(req) {
-                                Ok(ack) if ack.status == OrderStatus::Rejected => {
-                                    outcome.rejections += 1;
-                                    strategy.on_order_update(&mut ctx, ack.to_update(Utc::now()));
-                                }
-                                Ok(ack) => {
-                                    if ack.status == OrderStatus::Cancelled {
-                                        strategy
-                                            .on_order_update(&mut ctx, ack.to_update(Utc::now()));
-                                    }
-                                    if let Some(db) = db {
-                                        persist_order_ack(
-                                            db,
-                                            &mut outcome,
-                                            &strategy_name,
-                                            &ack,
-                                            mode,
-                                        )
-                                        .await;
-                                    }
-                                }
-                                Err(e) => {
-                                    outcome.order_errors += 1;
-                                    let msg = e.to_string();
-                                    tracing::error!(target: "engine", name = %strategy_name, "下单失败: {msg}");
-                                    outcome.last_error = Some(format!("下单失败: {msg}"));
-                                }
-                            }
-                        }
+                        // v4: 与 on_tick 产单同走异步提交出口 (结果经 OrderResult 回灌)。
+                        let follow_ups = strategy.on_fill(&mut ctx, fill);
+                        submit_orders_live(
+                            &mut ctx,
+                            follow_ups,
+                            &mut outcome,
+                            &strategy_name,
+                            &mut registry,
+                            &mut submitter,
+                        );
                         // 030 断点续接: 成交后立即持久化策略状态(关机/中止后重启可继续)。
                         if let Some(db) = db {
                             for (k, v) in strategy.state_snapshot() {
@@ -1848,6 +2229,78 @@ impl Engine {
                         }
                     }
                 },
+            }
+        }
+
+        // v4 停机排空: 等在途异步下单结果回灌 (超时 5s), 然后才做停机清理 ——
+        // 清理的撤单/残留判定基于登记表当前状态, 必须先把在途结果落账。
+        // 超时未回灌的按「结果未知」逐笔入账 (与传输失败同口径, 收尾提示用户核对);
+        // 排队未提交的单从未发往交易所, 只如实记数不列未知。
+        // 复审 #4: 排空态下结果回灌只释放在途名额、不再补发排队订单 ——
+        // 停机语义 = 不再向交易所提交新订单, 排队项截止时统一清空留痕。
+        {
+            submitter.draining = true;
+            let drain_deadline =
+                tokio::time::Instant::now() + Duration::from_secs(ORDER_DRAIN_TIMEOUT_SECS);
+            while !submitter.inflight.is_empty() {
+                let remaining =
+                    drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let msg = match tokio::time::timeout(remaining, order_rx.recv()).await {
+                    Ok(Some(m)) => m,
+                    // 通道关闭 (不应发生) 或超时 → 剩余在途按超时处置
+                    _ => break,
+                };
+                handle_order_result(
+                    msg,
+                    &mut ctx,
+                    strategy.as_mut(),
+                    &mut outcome,
+                    db,
+                    &strategy_name,
+                    mode,
+                    &exchange,
+                    &market,
+                    &pair,
+                    is_futures,
+                    hedge,
+                    liq_warn_threshold,
+                    notifier.as_ref(),
+                    &mut registry,
+                    &mut order_latency_us,
+                    &mut submitter,
+                )
+                .await;
+            }
+            if !submitter.inflight.is_empty() {
+                let now_ms = Utc::now().timestamp_millis();
+                tracing::warn!(
+                    target: "engine", name = %strategy_name,
+                    inflight = submitter.inflight.len(),
+                    timeout_s = ORDER_DRAIN_TIMEOUT_SECS,
+                    "停机排空超时: 在途下单未收到结果"
+                );
+                for intent in submitter.inflight.values() {
+                    outcome.order_errors += 1;
+                    registry.record_unknown(
+                        &intent.cid,
+                        &intent.pair,
+                        intent.side,
+                        intent.size,
+                        "停机排空超时未收到结果 (结果未知, 请核对交易所)",
+                        now_ms,
+                    );
+                }
+                submitter.inflight.clear();
+            }
+            if !submitter.queued.is_empty() {
+                tracing::warn!(
+                    target: "engine", name = %strategy_name, count = submitter.queued.len(),
+                    "停机时排队订单未提交 (未发往交易所, 不计结果未知)"
+                );
+                submitter.queued.clear();
             }
         }
 
@@ -2067,6 +2520,24 @@ impl Engine {
         outcome.oms = registry.counts();
         // 038 P1-F: 下单往返延迟归集 (含停机清理的兜底平仓单)。无样本 → None, 不打印假数字。
         outcome.order_latency = crate::latency::summarize(&mut order_latency_us);
+        // v4: 决策延迟并入同一统计对象 (两类样本都无 → 保持 None, 不打印假数字)。
+        {
+            let d = crate::latency::summarize_decision(&mut decision_latency_us);
+            match (&mut outcome.order_latency, d) {
+                (Some(s), dd) => s.decision = dd,
+                (None, Some(dd)) => {
+                    outcome.order_latency = Some(crate::latency::LatencyStats {
+                        count: 0,
+                        p50_us: 0,
+                        p95_us: 0,
+                        p99_us: 0,
+                        max_us: 0,
+                        decision: Some(dd),
+                    });
+                }
+                (None, None) => {}
+            }
+        }
         if let Some(s) = &outcome.order_latency {
             tracing::info!(target: "engine", name = %strategy_name, "{}", s.report_line());
         }
@@ -2726,25 +3197,28 @@ mod tests {
         );
         let mut strategy = OneShotLimitBuy { done: false };
         let mut outcome = RunOutcome::default();
+        let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<OrderResultMsg>();
+        let mut submitter = LiveSubmitter::new(otx, DEFAULT_MAX_INFLIGHT_ORDERS);
 
         live_decision_tick(
             &mut ctx,
             &mut strategy,
             &mut outcome,
-            None,
             "t-hb",
-            RunMode::Demo,
-            &(ex.clone() as Arc<dyn Exchange>),
-            &market,
-            "ETHUSDT",
-            false,
-            0.15,
             None,
             1440,
             &mut OrderRegistry::new(),
-            &mut Vec::new(),
+            &mut submitter,
         )
         .await;
+
+        // v4 新语义: 产单经后台任务异步提交, 主循环不阻塞 —— 结果从 OrderResult 通道回灌。
+        let msg = tokio::time::timeout(Duration::from_secs(5), orx.recv())
+            .await
+            .expect("在途下单结果应在超时前回灌")
+            .expect("通道存活 (tx 由 submitter 持有)");
+        assert_eq!(msg.source, OrderResultSource::Submitted);
+        assert!(msg.result.is_ok(), "ack 应为 Ok: {:?}", msg.result.as_ref().err());
 
         assert_eq!(outcome.orders_submitted, 1, "on_tick 产单经共用出口提交");
         assert_eq!(outcome.rejections, 0);
@@ -2754,5 +3228,519 @@ mod tests {
             "交易所必须真实收到订单 (RecordingExchange 记录)"
         );
         assert_eq!(outcome.ticks, 0, "共用出口不制造行情事实 (FR-003)");
+    }
+
+    /// v4: 回灌处置的三条关键语义 —— ① ack 即时成交乐观更新净仓 (不触网);
+    /// ② 传输失败按「结果未知」入账; ③ 本地拒单不计往返样本。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_handle_order_result_semantics() {
+        struct FilledAckExchange;
+        #[async_trait::async_trait]
+        impl Exchange for FilledAckExchange {
+            fn name(&self) -> &'static str {
+                "filled"
+            }
+            async fn get_markets(&self) -> CoreResult<Vec<Market>> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_klines(&self, _: &str, _: &str, _: u32) -> CoreResult<Vec<Kline>> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_orderbook(&self, _: &str, _: u32) -> CoreResult<ricow_core::OrderBook> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn place_order(&self, req: OrderRequest) -> CoreResult<OrderAck> {
+                Ok(OrderAck {
+                    exchange_order_id: "EX-1".into(),
+                    client_order_id: req.client_order_id,
+                    pair: req.pair,
+                    side: req.side,
+                    price: dec!(100),
+                    size: req.size,
+                    filled_size: req.size,
+                    status: OrderStatus::Filled,
+                })
+            }
+            async fn cancel_order(&self, _: &str, _: &str) -> CoreResult<()> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_open_orders(&self, _: &str) -> CoreResult<Vec<ricow_core::OrderInfo>> {
+                Ok(Vec::new())
+            }
+            async fn get_balance(&self, _: &str) -> CoreResult<Balance> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_position(&self, _: &str) -> CoreResult<Option<Position>> {
+                Ok(None)
+            }
+            async fn subscribe_orderbook(
+                &self,
+                _: &str,
+            ) -> CoreResult<Pin<Box<dyn Stream<Item = ricow_core::OrderBookUpdate> + Send>>>
+            {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+            async fn subscribe_user_events(
+                &self,
+            ) -> CoreResult<Pin<Box<dyn Stream<Item = UserEvent> + Send>>> {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+
+        let config = test_config("t-or", "ETHUSDT");
+        let ex = Arc::new(FilledAckExchange);
+        let mut ctx =
+            LiveContext::new(ex.clone(), config.clone(), tokio::runtime::Handle::current());
+        let market = Market {
+            symbol: "ETHUSDT".into(),
+            base_asset: "ETH".into(),
+            quote_asset: "USDT".into(),
+            is_perpetual: true,
+            min_size: dec!(0.001),
+            tick_size: dec!(0.01),
+            step_size: None,
+            min_notional: None,
+            max_leverage: None,
+            margin_mode: None,
+            is_delisted: false,
+        };
+        ctx.set_markets(std::slice::from_ref(&market));
+
+        struct NoopStrategy;
+        impl ricow_strategy::Strategy for NoopStrategy {}
+        let mut strategy = NoopStrategy;
+
+        let (otx, _orx) = tokio::sync::mpsc::unbounded_channel::<OrderResultMsg>();
+        let mut submitter = LiveSubmitter::new(otx, DEFAULT_MAX_INFLIGHT_ORDERS);
+        let mut registry = OrderRegistry::new();
+        let mut latency: Vec<u64> = Vec::new();
+        let mut outcome = RunOutcome::default();
+
+        // ① ack 即时全成 → 乐观更新净仓 (one-way 合约: 不触网, 持仓立即可见)。
+        let ack = OrderAck {
+            exchange_order_id: "EX-1".into(),
+            client_order_id: "g-1".into(),
+            pair: "ETHUSDT".into(),
+            side: OrderSide::Buy,
+            price: dec!(100),
+            size: dec!(1),
+            filled_size: dec!(1),
+            status: OrderStatus::Filled,
+        };
+        handle_order_result(
+            OrderResultMsg {
+                intent: OrderIntent {
+                    cid: "g-1".into(),
+                    pair: "ETHUSDT".into(),
+                    side: OrderSide::Buy,
+                    size: dec!(1),
+                },
+                result: Ok(ack),
+                latency_us: 42,
+                source: OrderResultSource::Submitted,
+            },
+            &mut ctx,
+            &mut strategy,
+            &mut outcome,
+            None,
+            "t-or",
+            RunMode::Demo,
+            &(ex.clone() as Arc<dyn Exchange>),
+            &market,
+            "ETHUSDT",
+            true,
+            false,
+            0.15,
+            None,
+            &mut registry,
+            &mut latency,
+            &mut submitter,
+        )
+        .await;
+        let pos = ctx.position("ETHUSDT").expect("乐观更新后净仓可见");
+        assert_eq!((pos.side, pos.size, pos.entry_price), (OrderSide::Buy, dec!(1), dec!(100)));
+        assert_eq!(latency.len(), 1, "真实往返计入样本");
+
+        // ② 传输失败 → 「结果未知」入账 + order_errors 计数。
+        handle_order_result(
+            OrderResultMsg {
+                intent: OrderIntent {
+                    cid: "g-2".into(),
+                    pair: "ETHUSDT".into(),
+                    side: OrderSide::Sell,
+                    size: dec!(0.5),
+                },
+                result: Err(CoreError::Exchange("timeout".into())),
+                latency_us: 7,
+                source: OrderResultSource::Submitted,
+            },
+            &mut ctx,
+            &mut strategy,
+            &mut outcome,
+            None,
+            "t-or",
+            RunMode::Demo,
+            &(ex.clone() as Arc<dyn Exchange>),
+            &market,
+            "ETHUSDT",
+            true,
+            false,
+            0.15,
+            None,
+            &mut registry,
+            &mut latency,
+            &mut submitter,
+        )
+        .await;
+        assert_eq!(outcome.order_errors, 1);
+        assert_eq!(registry.counts().unknown, 1, "传输失败必须列结果未知");
+        assert_eq!(registry.unknowns()[0].client_order_id_hint, "g-2");
+
+        // ③ 本地拒单 (未走网络) → 不计往返样本, 拒单回传策略。
+        let rejected = OrderAck {
+            exchange_order_id: String::new(),
+            client_order_id: "g-3".into(),
+            pair: "ETHUSDT".into(),
+            side: OrderSide::Buy,
+            price: dec!(100),
+            size: dec!(1),
+            filled_size: Decimal::ZERO,
+            status: OrderStatus::Rejected,
+        };
+        handle_order_result(
+            OrderResultMsg {
+                intent: OrderIntent {
+                    cid: "g-3".into(),
+                    pair: "ETHUSDT".into(),
+                    side: OrderSide::Buy,
+                    size: dec!(1),
+                },
+                result: Ok(rejected),
+                latency_us: 0,
+                source: OrderResultSource::LocalReject,
+            },
+            &mut ctx,
+            &mut strategy,
+            &mut outcome,
+            None,
+            "t-or",
+            RunMode::Demo,
+            &(ex.clone() as Arc<dyn Exchange>),
+            &market,
+            "ETHUSDT",
+            true,
+            false,
+            0.15,
+            None,
+            &mut registry,
+            &mut latency,
+            &mut submitter,
+        )
+        .await;
+        assert_eq!(outcome.rejections, 1);
+        // 样本仍是 ①② 两笔 (本地拒单无网络, 不追加)。
+        assert_eq!(latency.len(), 2, "本地拒单不计往返样本");
+    }
+
+    /// v4 并发护栏: 在途满 → 排队; 结果回灌后 drain (提交管道保持满载, 不丢单)。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_submitter_inflight_cap_and_drain() {
+        struct SlowAckExchange;
+        #[async_trait::async_trait]
+        impl Exchange for SlowAckExchange {
+            fn name(&self) -> &'static str {
+                "slow"
+            }
+            async fn get_markets(&self) -> CoreResult<Vec<Market>> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_klines(&self, _: &str, _: &str, _: u32) -> CoreResult<Vec<Kline>> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_orderbook(&self, _: &str, _: u32) -> CoreResult<ricow_core::OrderBook> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn place_order(&self, req: OrderRequest) -> CoreResult<OrderAck> {
+                Ok(OrderAck {
+                    exchange_order_id: "EX".into(),
+                    client_order_id: req.client_order_id,
+                    pair: req.pair,
+                    side: req.side,
+                    price: dec!(1),
+                    size: req.size,
+                    filled_size: Decimal::ZERO,
+                    status: OrderStatus::Open,
+                })
+            }
+            async fn cancel_order(&self, _: &str, _: &str) -> CoreResult<()> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_open_orders(&self, _: &str) -> CoreResult<Vec<ricow_core::OrderInfo>> {
+                Ok(Vec::new())
+            }
+            async fn get_balance(&self, _: &str) -> CoreResult<Balance> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_position(&self, _: &str) -> CoreResult<Option<Position>> {
+                Ok(None)
+            }
+            async fn subscribe_orderbook(
+                &self,
+                _: &str,
+            ) -> CoreResult<Pin<Box<dyn Stream<Item = ricow_core::OrderBookUpdate> + Send>>>
+            {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+            async fn subscribe_user_events(
+                &self,
+            ) -> CoreResult<Pin<Box<dyn Stream<Item = UserEvent> + Send>>> {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+
+        let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<OrderResultMsg>();
+        let mut submitter = LiveSubmitter::new(otx, 2);
+        let ex = Arc::new(SlowAckExchange);
+        for i in 0..5 {
+            let req = OrderRequest::new_limit(
+                "ETHUSDT",
+                OrderSide::Buy,
+                dec!(100),
+                Decimal::from(i + 1),
+            );
+            submitter.enqueue(ex.clone() as Arc<dyn Exchange>, req);
+        }
+        assert_eq!(submitter.inflight.len(), 2, "在途上限生效");
+        assert_eq!(submitter.queued.len(), 3, "超限进队列");
+
+        // 收 5 笔回灌, 每笔后模拟 drain (on_result_arrived 自动排队提交)。
+        let mut got = 0;
+        while got < 5 {
+            let msg = tokio::time::timeout(Duration::from_secs(5), orx.recv())
+                .await
+                .expect("第 {got} 笔结果应回灌")
+                .expect("通道存活");
+            submitter.on_result_arrived(&msg.intent.cid);
+            got += 1;
+        }
+        assert!(submitter.inflight.is_empty() && submitter.queued.is_empty(), "全部提交并回灌");
+    }
+
+    /// 审核 F3: 排队同样有上限 —— 超限订单本地拒单回灌 (确定未发出), 不无界积压。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_submitter_queue_cap_rejects_overflow() {
+        struct AckExchange;
+        #[async_trait::async_trait]
+        impl Exchange for AckExchange {
+            fn name(&self) -> &'static str {
+                "ack"
+            }
+            async fn get_markets(&self) -> CoreResult<Vec<Market>> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_klines(&self, _: &str, _: &str, _: u32) -> CoreResult<Vec<Kline>> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_orderbook(&self, _: &str, _: u32) -> CoreResult<ricow_core::OrderBook> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn place_order(&self, req: OrderRequest) -> CoreResult<OrderAck> {
+                Ok(OrderAck {
+                    exchange_order_id: "EX".into(),
+                    client_order_id: req.client_order_id,
+                    pair: req.pair,
+                    side: req.side,
+                    price: dec!(1),
+                    size: req.size,
+                    filled_size: Decimal::ZERO,
+                    status: OrderStatus::Open,
+                })
+            }
+            async fn cancel_order(&self, _: &str, _: &str) -> CoreResult<()> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_open_orders(&self, _: &str) -> CoreResult<Vec<ricow_core::OrderInfo>> {
+                Ok(Vec::new())
+            }
+            async fn get_balance(&self, _: &str) -> CoreResult<Balance> {
+                Err(CoreError::InvalidArgument("n/a".into()))
+            }
+            async fn get_position(&self, _: &str) -> CoreResult<Option<Position>> {
+                Ok(None)
+            }
+            async fn subscribe_orderbook(
+                &self,
+                _: &str,
+            ) -> CoreResult<Pin<Box<dyn Stream<Item = ricow_core::OrderBookUpdate> + Send>>>
+            {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+            async fn subscribe_user_events(
+                &self,
+            ) -> CoreResult<Pin<Box<dyn Stream<Item = UserEvent> + Send>>> {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+
+        let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<OrderResultMsg>();
+        // 在途 1 + 排队上限: 再多一笔必须被拒 (不占 inflight/queued)。
+        let mut submitter = LiveSubmitter::new(otx, 1);
+        let ex = Arc::new(AckExchange);
+        let total = 1 + MAX_QUEUED_ORDERS + 2;
+        for i in 0..total {
+            let mut req =
+                OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, dec!(100), Decimal::ONE);
+            req.client_order_id = format!("q-{i}");
+            submitter.enqueue(ex.clone() as Arc<dyn Exchange>, req);
+        }
+        assert_eq!(submitter.inflight.len(), 1);
+        assert_eq!(submitter.queued.len(), MAX_QUEUED_ORDERS, "排队不超上限");
+
+        // 回灌侧: 只有 1 笔真实提交 (在途) + 2 笔溢出拒单; 排队 64 笔未 drain 不回灌。
+        let mut rejects = 0;
+        let mut submitted = 0;
+        for _ in 0..3 {
+            let msg = tokio::time::timeout(Duration::from_secs(5), orx.recv())
+                .await
+                .expect("结果应回灌")
+                .expect("通道存活");
+            match msg.source {
+                OrderResultSource::QueueOverflow => {
+                    rejects += 1;
+                    let ack = msg.result.expect("溢出拒单为 Ok(Rejected)");
+                    assert_eq!(ack.status, OrderStatus::Rejected);
+                }
+                _ => submitted += 1,
+            }
+        }
+        assert_eq!(rejects, 2, "溢出两笔本地拒单");
+        assert_eq!(submitted, 1, "仅在途一笔真实提交");
+    }
+
+    // ---- v4: dry-run 统一回灌通道离线冒烟 (不触网: 本地替身行情 + 探测策略) ----
+
+    static PROBE_UPDATES: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
+
+    /// 探测策略: tick1 撤单+限价买, tick3 再撤单; `on_order_update` 记录
+    /// (送达时已完成的 tick 数, 状态) —— 验证 v4 回灌通道送达**完整且时序合理**
+    /// (tick1 的 ack 不早于 tick1 完成、tick3 收尾 ack 不丢)。
+    #[derive(Default)]
+    struct TimingProbe {
+        tick: u64,
+    }
+    impl ricow_strategy::Strategy for TimingProbe {
+        fn on_tick(&mut self, _ctx: &mut dyn ricow_strategy::Context) -> Vec<OrderRequest> {
+            self.tick += 1;
+            if self.tick == 1 {
+                let mut cancel =
+                    OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, dec!(1), dec!(1));
+                cancel.action = OrderAction::CancelPending;
+                return vec![
+                    cancel,
+                    OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, dec!(100), dec!(1)),
+                ];
+            }
+            if self.tick == 3 {
+                let mut cancel =
+                    OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, dec!(1), dec!(1));
+                cancel.action = OrderAction::CancelPending;
+                return vec![cancel];
+            }
+            Vec::new()
+        }
+        fn on_order_update(&mut self, _ctx: &mut dyn ricow_strategy::Context, upd: OrderUpdate) {
+            PROBE_UPDATES.lock().unwrap().push((self.tick, format!("{:?}", upd.status)));
+        }
+    }
+
+    struct ProbeResolver;
+    impl ricow_strategy::StrategyResolver for ProbeResolver {
+        fn create(&self, t: &str, _c: &StrategyConfig) -> CoreResult<Box<dyn Strategy>> {
+            if t == "probe_timing" {
+                PROBE_UPDATES.lock().unwrap().clear();
+                Ok(Box::new(TimingProbe::default()))
+            } else {
+                Err(CoreError::InvalidArgument(format!("未知策略: {t}")))
+            }
+        }
+    }
+
+    /// 替身行情: 预置帧序列回放, 放完即流结束 (主循环自然退出, 无需停机信号)。
+    struct PacedFeedExchange {
+        frames: Vec<ricow_core::OrderBookUpdate>,
+    }
+
+    #[async_trait::async_trait]
+    impl Exchange for PacedFeedExchange {
+        fn name(&self) -> &'static str {
+            "paced"
+        }
+        async fn get_markets(&self) -> CoreResult<Vec<Market>> {
+            Err(CoreError::InvalidArgument("n/a".into()))
+        }
+        async fn get_klines(&self, _: &str, _: &str, _: u32) -> CoreResult<Vec<Kline>> {
+            Err(CoreError::InvalidArgument("n/a".into()))
+        }
+        async fn get_orderbook(&self, _: &str, _: u32) -> CoreResult<ricow_core::OrderBook> {
+            Err(CoreError::InvalidArgument("n/a".into()))
+        }
+        async fn place_order(&self, _: OrderRequest) -> CoreResult<OrderAck> {
+            Err(CoreError::InvalidArgument("dry run 虚拟撮合不应触网".into()))
+        }
+        async fn cancel_order(&self, _: &str, _: &str) -> CoreResult<()> {
+            Err(CoreError::InvalidArgument("dry run 虚拟撮合不应触网".into()))
+        }
+        async fn get_open_orders(&self, _: &str) -> CoreResult<Vec<ricow_core::OrderInfo>> {
+            Ok(Vec::new())
+        }
+        async fn get_balance(&self, _: &str) -> CoreResult<Balance> {
+            Err(CoreError::InvalidArgument("n/a".into()))
+        }
+        async fn get_position(&self, _: &str) -> CoreResult<Option<Position>> {
+            Ok(None)
+        }
+        async fn subscribe_orderbook(
+            &self,
+            _: &str,
+        ) -> CoreResult<Pin<Box<dyn Stream<Item = ricow_core::OrderBookUpdate> + Send>>> {
+            Ok(Box::pin(futures::stream::iter(self.frames.clone())))
+        }
+        async fn subscribe_user_events(
+            &self,
+        ) -> CoreResult<Pin<Box<dyn Stream<Item = UserEvent> + Send>>> {
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    fn frame(ask: Decimal, bid: Decimal) -> ricow_core::OrderBookUpdate {
+        ricow_core::OrderBookUpdate {
+            pair: "ETHUSDT".into(),
+            bids: vec![ricow_core::PriceLevel { price: bid, size: dec!(10) }],
+            asks: vec![ricow_core::PriceLevel { price: ask, size: dec!(10) }],
+            timestamp: Utc::now(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dry_run_unified_ack_channel_smoke() {
+        ricow_strategy::set_resolver(&ProbeResolver);
+        let mut config = test_config("t-dry", "ETHUSDT");
+        config.strategy_type = "probe_timing".into();
+        let exchange = Arc::new(PacedFeedExchange {
+            frames: vec![frame(dec!(101), dec!(99)), frame(dec!(99.5), dec!(99)), frame(dec!(99.5), dec!(99))],
+        });
+        let initial = Balance { asset: "USDT".into(), free: dec!(10000), locked: Decimal::ZERO };
+
+        let outcome =
+            Engine.run_dry_run(config, exchange, initial, None, None, None).await.expect("dry run");
+
+        assert_eq!(outcome.ticks, 3, "三帧行情 → 三拍决策");
+        assert_eq!(outcome.fills, 1, "tick1 挂买@100, 第二帧 ask 99.5 穿越 → 恰一笔虚拟成交");
+        assert_eq!(outcome.orders_submitted, 3, "撤单指令×2 + 限价买×1");
+        let updates = PROBE_UPDATES.lock().unwrap().clone();
+        assert_eq!(updates.len(), 2, "两条撤单 ack 都必须经回灌通道送达策略 (收尾不丢)");
+        assert!(updates.iter().all(|(_, s)| s == "Cancelled"), "{updates:?}");
+        assert_eq!(updates[0].0, 1, "tick1 的 ack 在 tick1 完成后、tick2 决策前送达 (延迟一拍语义)");
+        assert_eq!(updates[1].0, 3, "最后一拍的 ack 在停机清理前回灌, 不静默丢失");
     }
 }

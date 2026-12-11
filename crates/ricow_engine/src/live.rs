@@ -421,6 +421,8 @@ pub fn plan_cleanup(
             reduce_only: market.is_perpetual && !hedge,
             position_side,
             action: OrderAction::Place,
+            time_in_force: None,
+            replace: None,
         });
     }
     plan

@@ -623,6 +623,8 @@ mod tests {
                     reduce_only: false,
                     position_side: None,
                     action: OrderAction::CancelPending,
+                    time_in_force: None,
+                    replace: None,
                     client_order_id: String::new(),
                 }],
                 _ => Vec::new(),

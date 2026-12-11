@@ -9,8 +9,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, Stream, StreamExt};
 use ricow_core::{
-    CoreError, CoreResult, Kline, OrderBook, OrderBookUpdate, OrderFill, OrderSide, OrderStatus,
-    OrderUpdate, UserEvent,
+    BookTicker, CoreError, CoreResult, Kline, OrderBook, OrderBookUpdate, OrderFill, OrderSide,
+    OrderStatus, OrderUpdate, UserEvent,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -67,6 +67,20 @@ impl BinanceClient {
         } else {
             SPOT_WS_API_MAINNET
         }
+    }
+
+    /// 订阅现货实时最优价 (`<symbol>@bookTicker`, v4 行情提速)。
+    pub async fn subscribe_book_ticker(
+        &self,
+        symbol: &str,
+    ) -> CoreResult<Pin<Box<dyn Stream<Item = BookTicker> + Send>>> {
+        let stream_name = format!("{}@bookTicker", symbol.to_lowercase());
+        let ws_url = format!("{}/{stream_name}", self.ws_base());
+        let (tx, rx) = mpsc::channel::<BookTicker>(256);
+        tokio::spawn(async move {
+            run_book_ticker_ws(&ws_url, tx).await;
+        });
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
     }
 
     pub async fn subscribe_depth(
@@ -632,8 +646,81 @@ async fn user_data_session(
     }
 }
 
-// ---- WS-API (用户数据流) ----
+// ---- bookTicker (实时最优价, v4 行情提速) ----
 
+/// bookTicker 帧解析 (现货/合约同构字段; 纯函数, 便于单测)。
+pub(crate) fn parse_book_ticker_frame(v: &Value) -> Option<BookTicker> {
+    if v.get("e").and_then(|e| e.as_str()) != Some("bookTicker") {
+        return None;
+    }
+    let dec = |k: &str| Decimal::from_str(v.get(k)?.as_str()?).ok();
+    Some(BookTicker {
+        pair: v.get("s")?.as_str()?.to_string(),
+        bid_price: dec("b")?,
+        bid_qty: dec("B")?,
+        ask_price: dec("a")?,
+        ask_qty: dec("A")?,
+        event_ms: v.get("E").and_then(|x| x.as_i64()).unwrap_or(0),
+    })
+}
+
+/// bookTicker 守护: 断线指数退避重连 (与 `run_depth_ws` 同守护模式, 无需快照 ——
+/// 每帧都是完整顶价, 天然幂等)。消费端退出 (`tx.is_closed()`) 即停止。
+pub(crate) async fn run_book_ticker_ws(ws_url: &str, tx: mpsc::Sender<BookTicker>) {
+    let mut retry = 0u32;
+    loop {
+        if tx.is_closed() {
+            return;
+        }
+        match book_ticker_session(ws_url, &tx).await {
+            Ok(()) => return, // 消费端退出, 正常收尾
+            Err(e) => {
+                retry += 1;
+                let delay = backoff_delay(retry);
+                tracing::warn!(target: "bn.ws", error = %e, retry, delay_ms = delay.as_millis(), "bookTicker 流断开, 重连中");
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+async fn book_ticker_session(
+    ws_url: &str,
+    tx: &mpsc::Sender<BookTicker>,
+) -> CoreResult<()> {
+    let (ws_stream, _) =
+        connect_async(ws_url).await.map_err(|e| CoreError::Network(e.to_string()))?;
+    let (mut write, mut read) = ws_stream.split();
+    loop {
+        // 半开挂死兜底 (审计 H-3 口径): bookTicker 高频推送, 60s 无帧必为死流
+        let msg = match tokio::time::timeout(DEPTH_READ_IDLE, read.next()).await {
+            Ok(m) => m,
+            Err(_) => {
+                return Err(CoreError::Network("bookTicker 流空闲超时 (半开?)".into()));
+            }
+        };
+        match msg {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Some(bt) = parse_book_ticker_frame(&v) {
+                        if tx.send(bt).await.is_err() {
+                            return Ok(()); // 消费端已退出
+                        }
+                    }
+                }
+            }
+            Some(Ok(Message::Ping(data))) => {
+                let _ = write.send(Message::Pong(data)).await;
+            }
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                return Err(CoreError::Network("bookTicker 流结束".into()))
+            }
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+// ---- WS-API (用户数据流) ----
 /// WS-API 一帧的语义 (纯逻辑, 便于单测)。
 #[derive(Debug)]
 enum WsApiFrame {
@@ -1007,6 +1094,20 @@ mod tests {
             "k": {"t": i64::MAX, "T": i64::MAX, "o": "1", "h": "1", "l": "1", "c": "1", "v": "1"}
         }))
         .is_none());
+    }
+
+    #[test]
+    fn test_parse_book_ticker_frame() {
+        // 现货/合约同构字段 (实测样本口径: b/B=买价/量, a/A=卖价/量)
+        let v = serde_json::json!({"e":"bookTicker","u":400920217,"s":"BNBUSDT","b":"25.02","B":"31.21","a":"25.03","A":"40.66","T":1527730598939_i64,"E":1527730598917_i64});
+        let bt = parse_book_ticker_frame(&v).expect("合法帧应解析");
+        assert_eq!(bt.pair, "BNBUSDT");
+        assert_eq!(bt.bid_price.to_string(), "25.02");
+        assert_eq!(bt.ask_qty.to_string(), "40.66");
+        assert_eq!(bt.event_ms, 1527730598917);
+        // 非 bookTicker / 缺字段 → None (忽略, 不断流)
+        assert!(parse_book_ticker_frame(&serde_json::json!({"e": "depthUpdate"})).is_none());
+        assert!(parse_book_ticker_frame(&serde_json::json!({"e": "bookTicker", "s": "X"})).is_none());
     }
 
     #[test]

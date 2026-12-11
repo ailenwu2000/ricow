@@ -137,11 +137,13 @@ pub async fn run(args: RunArgs) -> CoreResult<()> {
     // demo 凭据与时钟预检仍是硬要求, 且打印时绝不把它说成实盘。
     if args.demo {
         // 凭据已在视野校验前快速失败(见上); 这里只做时钟预检
-        // FR-008 时钟预检走共享内核 (与实盘同一份判定, 只换服务器: demo 端点)
+        // v4: demo 判定基准改为**主网交易所时间** —— demo 集群服务器时钟实测比主网慢
+        // 1.5~1.9s 且随负载漂移 (specs/testnet.md 2026-09/12 两轮实测), 拿它判"本机快"是误伤;
+        // 预检的本意是"本机时钟可信", 权威基准只能是真实交易所。
         let skew_ms =
-            crate::commands::ctrl::clock_gate_shared(&config.market, crate::commands::Mode::Demo)
+            crate::commands::ctrl::clock_gate_shared(&config.market, crate::commands::Mode::Live)
                 .await?;
-        println!("时钟预检通过(按 demo 服务器): 本机比服务器 {skew_ms:+} ms");
+        println!("时钟预检通过(本机对主网交易所基准): 本机比服务器 {skew_ms:+} ms");
         println!(
             "启动策略 {} ({}, {} · 真实调用测试网下单接口, 无真实资金)。",
             config.name,
@@ -160,6 +162,23 @@ pub async fn run(args: RunArgs) -> CoreResult<()> {
             }
         );
         let demo_exchange = build_exchange(&config, crate::commands::Mode::Demo).await?;
+        // v4: 签名 timestamp 按 **demo 口径** skew 校正 (签名由 demo 服务器校验, demo 集群比
+        // 主网慢 1.5~1.9s → 拿主网口径校正会欠校, 间歇 -1021; 见 BnFuturesExchange::apply_clock_skew)。
+        // 审核 F1: apply_clock_skew 是覆盖写入 —— 主网口径 (skew_ms) 只在 demo 测量失败时兜底,
+        // 不得在其后再调一次顶掉 demo 校正。
+        match crate::commands::fetch_clock_skew(&config.market, crate::commands::Mode::Demo).await {
+            Ok(demo_skew) => {
+                println!("demo 服务器时钟偏差: {demo_skew:+} ms (已用于签名时间戳校正)");
+                demo_exchange.apply_clock_skew(demo_skew);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "engine", error = %e,
+                    "demo 时钟偏差测量失败, 回退主网预检偏差校正 (可能欠校)"
+                );
+                demo_exchange.apply_clock_skew(skew_ms);
+            }
+        }
         if !args.close_all {
             println!("提示: 未带 --close-all, 停机时只做撤单兜底, 持仓保留");
         }
@@ -204,6 +223,8 @@ pub async fn run(args: RunArgs) -> CoreResult<()> {
             println!("时钟预检通过: 本机比交易所服务器 {skew_ms:+} ms");
 
             let live_exchange = build_exchange(&config, crate::commands::Mode::Live).await?;
+            // v4: 同 demo 口径, 预检偏差接入签名时间戳
+            live_exchange.apply_clock_skew(skew_ms);
             println!(
                 "启动策略 {} (实盘{}, 真实资金)。停机方式: stdin 输入 stop / 管道关闭 / Ctrl-C",
                 config.name,

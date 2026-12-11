@@ -118,6 +118,18 @@ pub(crate) fn bn_futures_signed_mode(
     if mode == Mode::Demo {
         client = client.with_base_url(DEMO_FAPI_URL)?;
     }
+    // v4: 交易通道开关 ([exchange] trade_channel, 缺省 auto = WS 优先 REST 兜底)。
+    // 配置读取失败不阻断构造 (凭据加载路径已读过一次, 此处只为取可选键; 报错会在这里变成启动失败)。
+    let ch = match config_file::load(&project_root()) {
+        Ok(cfg) => cfg.exchange.trade_channel,
+        Err(e) => {
+            tracing::warn!(target: "engine", error = %e, "读取 [exchange].trade_channel 失败, 按默认 auto");
+            None
+        }
+    };
+    if let Some(v) = ch {
+        client = client.with_trade_channel(ricow_binance::TradeChannel::parse(&v)?);
+    }
     Ok(ricow_binance::BnFuturesExchange::new(client))
 }
 

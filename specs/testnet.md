@@ -183,3 +183,56 @@ export RICOW_FAPI_BASE_URL=https://demo-fapi.binance.com
 
 **其他实测事实**: 现货 `minNotional` 5 USDT; 停机后残留 `0.000058 ETH` 尘埃(低于最小名义额, 卖不掉, 属正常);
 用户流通知逐笔可达(本轮通知里完整留档了那一串几何级数卖单, 是缺陷定位的关键证据)。
+
+## v4 探针实测 (2026-12-11, 实盘执行链路极速化)
+
+只读探针 (无下单/无资金动作), 本机直连 (无代理):
+
+- **主网 ws-fapi 交易通道可达**: `wss://ws-fapi.binance.com/ws-fapi/v1` 握手 + 帧协议与实现一致
+  (`{id,method,params}` → `{id,status,error,rateLimits[]}`); 假 key logon → `401/-2014 API-key format invalid`;
+  未登录 `order.place` → `400/-1103 param apikey not found` (即未 logon 会话不受理交易请求, 与"先 logon 后直发"设计一致)。
+- **demo 无交易 WS API**: `wss://demo-ws-fapi.binance.com/ws-fapi/v1` 被 302 重定向到官网页面 (非 WS 服务);
+  demo-fapi REST `POST /fapi/v1/order/cancelReplace` → `-5000 Path ... invalid` (**无原子换单端点**)。
+  → `ws_api_base_for` 对 demo 返回 None, auto 模式干净退化 REST; Replace 维持 WS-only 决策。
+  主网 REST cancelReplace 存在性无法本机判定 (未签名 POST 一律被 WAF 回 HTML 404, 与不存在路径无差), 不影响上述决策。
+- **TradFi 合约元数据** (fapi exchangeInfo, 免 key): `contractType=TRADIFI_PERPETUAL` 共 **256** 个
+  (EQUITY 213 / HK_EQUITY 17 / COMMODITY 8 / KR_EQUITY 8 / PREMARKET 4 / TW_EQUITY 3 / CN_EQUITY 2 / FX 1;
+  样本 XAUUSDT/TSLAUSDT)。symbol 对象**无 `maxLeverage` 字段** (杠杆上限须走 `leverageBracket`, 引擎已按此实现);
+  `timeInForce` 全部为 `GTC/IOC/FOK/GTX/GTD` (v4 的四种 TIF 全支持; GTD 未接入); orderTypes 含 LIMIT/MARKET/STOP 系。
+- **bookTicker 流可用**: 主网 fstream (`btcusdt`/`tslausdt@bookTicker`) 与 **demo-fstream** (`solusdt@bookTicker`)
+  均即连即推 → live 主循环 coalesce/顶价直读在 demo 模式可完整冒烟。
+- **凭据现状** (当日): demo key 与主网 key 均被判无效 —— demo `-2014 API-key format invalid` (疑似长期未用被清理),
+  主网 `-2015 Invalid API-key, IP, or permissions` (错误体回显本机出口 IP, 疑似 IP 白名单限制)。
+  **待用户在 demo.binance.com 重建 key 并确认主网 key 白名单后**, 方可补做: live 主循环 demo 冒烟 (含 WS logon/下单)
+  与 REST↔WS 下单往返 A/B 基线。
+- 网络基线参考: 本机→demo-fapi 公共 `/time` 往返 median ≈ 1.7s (每次新建 TLS), 明显劣于常规部署位置;
+  A/B 数字须在最终部署环境复测才有代表性。
+
+## v4 demo 实测 (2026-12-11 第二轮, 新 demo key)
+
+**凭据**: `ricow.toml [exchange]` 的 demo_key/demo_secret 已更新为当日新建 key, 实测有效
+(`FuturesClient::with_credentials` + `BN_DEMO_KEY/BN_DEMO_SECRET` 环境变量两条路都通; key 值只存 ricow.toml, 不入库)。
+旧 key (2026-09 那对) 已失效 (-2014)。主网 binance_key 仍被 IP 白名单挡 (-2015, 回显出口 IP)。
+
+**TradFi 下单前置 = 协议签署** (本轮最重要发现): 未签署账户下 TradFi 单 →
+`-4411 Please sign TradFi-Perps agreement contract fapi`。签署端点 **`POST /fapi/v1/stock/contract`**
+(HMAC 签名, 账户级一次性, 幂等; demo 实测 200 SUCCESS)。已接入 `FuturesClient::sign_tradfi_perps_agreement`
++ `BnFuturesExchange::prepare` 启动自动签署 (失败仅 debug 日志, 不阻断非 TradFi 用途)。
+
+**TradFi demo 实测事实**:
+- demo-fapi exchangeInfo: TRADING 604 个, 其中 TRADIFI_PERPETUAL **30 个** (TSLAUSDT/XAUUSDT/XAGUSDT 有, **AAPLUSDT 无**)。
+- `commissionRate` 对 TradFi symbol 返回 **`makerCommissionRate`/`takerCommissionRate`** 字段名
+  (加密永续是 `makerCommission`/`takerCommission`); TSLAUSDT maker=0 taker=0.0004。已双字段名兼容。
+- `leverageBracket` TSLAUSDT demo 上限 **5x** (主网口径不同, 引擎 prepare 预检按此拒绝超限)。
+- TradFi 价格限制严: 限价单价格偏离盘口过大直接拒 (`Limit price can't be higher than ...`), tick=0.01, minNotional=5。
+- demo 账户默认**双向持仓** (one-way 下单回 `-4061 position side does not match`) → 引擎 `prepare(hedge=true)` 路径正常。
+
+**下单往返基线 (client 级, demo REST, 本机网络)**: 下单 median **456ms** / 撤单 median **513ms**
+(3 样本; `tests/demo_ws_trade_smoke.rs --ignored` 可复跑)。严格 `trade_channel=ws` 在 demo
+**26µs 快速失败** (无端点不试连, 口径 Network) —— 单一出口与三态映射按设计工作。
+
+**本机网络不适合时钟敏感实测**: 币安四端点 (`fapi`/`api`/`data-api`/`demo-fapi`) 返回的 `serverTime`
+互差最高 **7s+ 且排序漂移** (官方 NTP 不可能如此) → 本机链路存在响应缓存/时间篡改 (与首轮 DNS 污染同源)。
+时钟预检 (±1000ms 阈值) 在此环境必然误伤 → **引擎级 demo 实跑冒烟待换网络环境复做**;
+client 级实测不受影响的部分已在上一段留档。新增的 `FuturesClient::set_clock_offset_ms` /
+`Exchange::apply_clock_skew` (demo 预检改用主网基准 + demo 口径 skew 校正签名) 代码已就位并有单测。

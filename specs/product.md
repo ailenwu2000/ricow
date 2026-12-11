@@ -25,7 +25,7 @@
 ## 三、核心场景(用户旅程)
 
 1. ~~**横截面选币**(`ricow scan`)~~ ⚪ **已删除(2026-09-15)**: 该场景从产品范围移除(020-platform-scope-trim) —— 平台聚焦"跑策略", 不做选币推荐
-2. **开箱即跑**: 装好后选交易对 → 选内置策略(当前 2 个: 合约中性网格 / 合约香农单向持仓策略)→ 填参数(实例 TOML)→ **默认 Dry Run** 观察虚拟成交 → 确认后切实盘
+2. **开箱即跑**: 装好后选交易对 → 选内置策略(当前 3 个: 合约中性网格 / 合约香农单向持仓策略 / 合约香农双向持仓策略)→ 填参数(实例 TOML)→ **默认 Dry Run** 观察虚拟成交 → 确认后切实盘
 3. ~~**自定义策略(Lua 编写 → 编译门禁 → 沙箱回测 → 确认 → 部署)**~~ —— **070 删除**: 策略编写/AI 生成/部署链(`ricow create`/`new`/`approve`/`deploy`)整体下线; 策略由开发者用 Rust 编写测试(走 SDD 流程 + testnet 真实调用纪律), 编译进二进制、注册表登记, 用户只做配置与运行。原场景描述(002-ai-quant-researcher 三步部署)仅作历史叙述保留。
 4. **随时管理**: 多策略启停/查看盈亏; 成交通知 —— **已落地**(003-notifications: 策略 TOML `params.notify_webhook` 配置用户自选通道, 三类事件=成交/接近强平/停机残留(原"熔断"事件随平台亏损熔断于 2026-09-15 一并删除); 通道用通用 POST webhook 以守住"数据不出本机", 详见该档案)
 5. **高级买卖**: 限价回调买/卖(激活价 + 回调幅度)、阶梯买/卖(档数 + 价格区间 + 分布)、时间分批(TWAP)
@@ -58,14 +58,15 @@
 
 ## 六、功能范围(少而精)
 
-### 内置策略(2 个, Rust 实现, 随版本发布)
+### 内置策略(3 个, Rust 实现, 随版本发布)
 
 > 权威清单 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`(Rust 代码编译期进二进制; `catalog.rs` 为薄视图)。
 > 新增策略 = `ricow_strategies` 新模块 + 注册表加一行(引擎/CLI 零改动)。
 
+- **合约中性网格**: `neutral_grid_futures`(Rust 实现 `ricow_strategies/src/neutral_grid.rs`, 071 由香农版重写为币安式固定金额双向网格; 079 曾删除, 2026-12-10 恢复)—— 不建仓启动, 中间价上下按 ATR 间距挂固定金额限价单, 成交即改锚全撤重挂; 净名义敞口达投资额上限冻结趋势侧; 配置即用
 - **合约香农单向持仓策略**: `shannon_one_way_grid_futures`(Rust 实现 `ricow_strategies/src/shannon_one_way_grid.rs`, 由中性香农网格产品化改造)—— 三模式: neutral 中性(不建仓, 净仓围绕 0 双向收割)/ long 做多(下穿建仓价市价建多仓, 永不建空仓, 仓位耗尽市价清仓正常结束)/ short 做空(镜像); 虚拟账本 1:1 价值平衡(invest_amount 为含杠杆名义), 成交即新平衡价全撤重挂; 方向 flag 趋势侧间距放大; 定位长期运行、低风险、正向收益, 杠杆上限 5x
 - **合约香农双向持仓策略**: `shannon_two_way_grid_futures`(Rust 实现 `ricow_strategies/src/shannon_two_way_grid.rs`)—— hedge 持仓模式, 当前纯多头市价网格(暂不对冲、不产生空仓订单): invest_amount 为含杠杆名义口径(0 = 余额全额×杠杆), 杠杆 1~20; 市价单事件模型 —— 1h EMA3/6 金叉死叉状态驱动方向, 金叉买入开多、死叉卖出平多(量 cap 到多仓), 买卖都要求 |现价−平衡价| 超过最小网格间距才成交, 成交后平衡价 := 成交价; 买卖量由 1:1 虚拟账本恢复公式计算; 开局不建仓, 首个金叉以 现价+间距 播种虚拟账本后直接买入; 死叉无仓位时影子卖出(虚拟账本照常推进, 单列统计); 间距 = max(atr_mult×ATR, 下限×价格); 全仓清算 + 爆仓即停机; 杠杆上限 20x
-- 历史内置(Lua 时代, **070 全部删除**): 现货 `linear_position_grid`(051 线性仓位网格)/ `smart_position`(智能持仓 + 现金腿吃息)、合约网格系列 `shannon_grid_futures`(纯多头)/ `shannon_neutral_grid_futures`(中性香农, 071 重写为币安式 `neutral_grid_futures`, 该 Rust 版已于 2026-12-09 删除; 其后复活版已于 076 产品化改名为 `shannon_one_way_grid_futures`)/ `shannon_short_grid_futures`(做空); 更早的现货香农系列 4 个已于 2026-10-09 删除
+- 历史内置(Lua 时代, **070 全部删除**): 现货 `linear_position_grid`(051 线性仓位网格)/ `smart_position`(智能持仓 + 现金腿吃息)、合约网格系列 `shannon_grid_futures`(纯多头)/ `shannon_neutral_grid_futures`(中性香农, 071 重写为币安式 `neutral_grid_futures`, 该 Rust 版 079 曾删除、2026-12-10 恢复; 其后复活版已于 076 产品化改名为 `shannon_one_way_grid_futures`)/ `shannon_short_grid_futures`(做空); 更早的现货香农系列 4 个已于 2026-10-09 删除
 - ~~**执行组件库 exec**(供用户 Lua 策略调用的执行函数)~~ —— 070 随 Lua 体系删除(逻辑并入 Rust 策略本体); DCA/TWAP/限价回调/阶梯仍是**执行算法(怎么买/怎么卖)**而非独立策略
 
 > 自定义策略通道(用户 Lua 脚本 + AI 生成)已于 070 删除 —— 策略 = 开发者用 Rust 编写测试后内置, 用户只做配置。

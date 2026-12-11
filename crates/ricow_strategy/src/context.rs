@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use ricow_core::{
     parse_pair, Balance, CoreError, CoreResult, Exchange, Kline, Market, OrderAck, OrderAction,
-    OrderBook, OrderFill, OrderRequest, OrderSide, OrderStatus, OrderType, Position,
+    OrderBook, OrderFill, OrderRequest, OrderSide, OrderStatus, OrderType, Position, TimeInForce,
 };
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -134,6 +134,16 @@ pub trait Context: Send {
 
 // ---- LiveContext ----
 
+/// [`LiveContext::prepare_order`] 的结果: v4 异步提交路径的前置判定 (无网络)。
+pub enum Prepared {
+    /// 通过对齐与护栏, 可交后台任务提交交易所。
+    Ready(Arc<dyn Exchange>, OrderRequest),
+    /// 对齐/护栏拒单: 已是现成的 Rejected ack (事件流已记, 无需提交)。
+    Rejected(OrderAck),
+    /// 本地配置错误 (未知 exchange 前缀), 与 `place_order` 的 Err 分支同口径。
+    Failed(CoreError),
+}
+
 /// 实盘上下文。`place_order`/`cancel_order` 以阻塞方式桥接 async Exchange。
 pub struct LiveContext {
     exchanges: HashMap<String, Arc<dyn Exchange>>,
@@ -147,6 +157,9 @@ pub struct LiveContext {
     /// 交易所过滤器缓存 (启动期 `get_markets` 注入): 下单参数对齐的依据; 缺失则不干预参数。
     markets: RwLock<HashMap<String, Market>>,
     orderbook_cache: RwLock<HashMap<String, OrderBook>>,
+    /// v4 行情提速: bookTicker 实时顶价缓存 (pair → (bid, ask, 事件时刻 ms))。
+    /// 盘口流 (depth@100ms) 仍是决策主输入; 本缓存供"最新最优价"直读 (验收项)。
+    best_prices: RwLock<HashMap<String, (Decimal, Decimal, i64)>>,
     position_cache: RwLock<HashMap<String, Position>>,
     balance_cache: RwLock<HashMap<String, Balance>>,
     /// Simple Earn 理财余额缓存 (060): 键 = 资产大写, 值 = (在理财数量或查询失败, 缓存时刻 ms)。
@@ -198,6 +211,7 @@ impl LiveContext {
             pnl: PnlTracker::default(),
             markets: RwLock::new(HashMap::new()),
             orderbook_cache: RwLock::new(HashMap::new()),
+            best_prices: RwLock::new(HashMap::new()),
             position_cache: RwLock::new(HashMap::new()),
             balance_cache: RwLock::new(HashMap::new()),
             earn_cache: RwLock::new(HashMap::new()),
@@ -403,6 +417,192 @@ impl LiveContext {
             filled_size: Decimal::ZERO,
             status: OrderStatus::Cancelled,
         })
+    }
+
+    /// 提交前置准备 (v4 主循环异步化): cid 打戳 → 过滤器对齐 → 工程护栏, **不走网络**。
+    ///
+    /// 从 `place_order` 前半拆出, 判定逐字一致 (两条路径口径不允许漂移)。
+    /// 撤单指令 (`CancelPending`) 不在此处理 —— 归属撤单语义必须走 `place_order` 的同步短路。
+    pub fn prepare_order(&mut self, req: OrderRequest) -> Prepared {
+        let (prefix, base) = parse_pair(&req.pair);
+        let (prefix, base) = (prefix.to_string(), base.to_string());
+        // 032: 空订单号打唯一戳 (毫秒 + 单调序号), 避免同 tick 批量挂单撞 clientOrderId。
+        // 归属前缀稍后由 prepare_live_order 注入, 故此处只保证"批量内互不相同"。
+        let mut req = req;
+        if req.client_order_id.is_empty() {
+            self.order_seq = self.order_seq.wrapping_add(1);
+            req.client_order_id =
+                format!("{}{}", chrono::Utc::now().timestamp_millis(), self.order_seq);
+        }
+        // 拒单 ack 模板 (对齐失败时返回, 与风控拒单同形: 策略循环不中断)
+        let rejected_ack = OrderAck {
+            exchange_order_id: String::new(),
+            client_order_id: req.client_order_id.clone(),
+            pair: req.pair.clone(),
+            side: req.side,
+            price: req.price.unwrap_or(Decimal::ZERO),
+            size: req.size,
+            filled_size: Decimal::ZERO,
+            status: OrderStatus::Rejected,
+        };
+        // Replace 原语校验 (v4): 旧单号缺失 → 本地拒单 (交易所侧无从撤起)
+        if req.action == OrderAction::Replace {
+            let has_target =
+                req.replace.as_ref().map(|r| !r.cancel_client_order_id.is_empty()).unwrap_or(false);
+            if !has_target {
+                tracing::warn!(
+                    target: "strategy.live", name = %self.config.name, pair = %base,
+                    "Replace 缺少待撤旧单号 (replace.cancel_client_order_id)"
+                );
+                self.emit_event(KIND_ORDER_REJECTED, |ev| {
+                    ev.pair = Some(base.clone());
+                    ev.reason = Some("Replace 缺少待撤旧单号".into());
+                });
+                return Prepared::Rejected(rejected_ack);
+            }
+        }
+        // ① 实盘下单前处理: 注入归属前缀 + 按已缓存过滤器对齐 (无缓存则不干预)
+        let market = self.market_of(&base);
+        let req = match prepare_live_order(req, market.as_ref(), &self.order_prefix) {
+            Ok((r, adjustments)) => {
+                for a in &adjustments {
+                    tracing::warn!(
+                        target: "align", name = %self.config.name, pair = %r.pair,
+                        "下单参数已对齐: {a}"
+                    );
+                }
+                r
+            }
+            Err(e) => {
+                // 数量/名义不足交易所最小值: 以 Rejected ack 返回 (原因入日志, 不静默丢弃)
+                tracing::warn!(
+                    target: "align", name = %self.config.name, pair = %base,
+                    "对齐拒单: {e}"
+                );
+                let (pair, side) = (rejected_ack.pair.clone(), format!("{:?}", rejected_ack.side));
+                let size = rejected_ack.size.to_string();
+                self.emit_event(KIND_ORDER_REJECTED, |ev| {
+                    ev.pair = Some(pair);
+                    ev.side = Some(side);
+                    ev.size = Some(size);
+                    ev.reason = Some(format!("对齐拒单: {e}"));
+                });
+                return Prepared::Rejected(rejected_ack);
+            }
+        };
+        // ② 工程护栏 (019-R5): 对齐后再校验 (看到的是实际下单量)
+        if let Some(rejected) = self.guard_reject(&req) {
+            return Prepared::Rejected(rejected);
+        }
+        match self.resolve_exchange(&prefix) {
+            Ok(exchange) => Prepared::Ready(exchange, req),
+            Err(e) => Prepared::Failed(e),
+        }
+    }
+
+    /// 记一条提交成功事件 (同步 `place_order` 与 v4 异步回灌共用; 含交易所侧拒单)。
+    ///
+    /// 策略侧最需要知道的是"我下了什么、结果是什么"。
+    pub fn emit_order_placed(&self, ack: &OrderAck) {
+        self.emit_event(KIND_ORDER_PLACED, |ev| {
+            ev.pair = Some(ack.pair.clone());
+            ev.side = Some(format!("{:?}", ack.side));
+            ev.price = Some(ack.price.to_string());
+            ev.size = Some(ack.size.to_string());
+            ev.filled_size = Some(ack.filled_size.to_string());
+            ev.order_id = Some(ack.exchange_order_id.clone());
+            ev.client_order_id = Some(ack.client_order_id.clone());
+            ev.status = Some(format!("{:?}", ack.status));
+        });
+    }
+
+    /// 记一条提交失败事件 (同步/异步路径共用; 未开启事件流时 no-op)。
+    pub fn emit_submit_failed(&self, reason: &str) {
+        self.emit_event(KIND_ORDER_REJECTED, |ev| ev.reason = Some(reason.to_string()));
+    }
+
+    /// 记一条本地拒单事件 (引擎排队超限回灌路径; 复审 #3)。
+    ///
+    /// 拒单必须进事件流 —— 与对齐/护栏拒单同口径, 溢出路不经过 `prepare_order` 的事件出口,
+    /// 由引擎在回灌处置时经此补齐。
+    pub fn emit_order_rejected(&self, pair: &str, side: OrderSide, size: Decimal, reason: &str) {
+        let (pair, side, size, reason) = (
+            pair.to_string(),
+            format!("{:?}", side),
+            size.to_string(),
+            reason.to_string(),
+        );
+        self.emit_event(KIND_ORDER_REJECTED, |ev| {
+            ev.pair = Some(pair);
+            ev.side = Some(side);
+            ev.size = Some(size);
+            ev.reason = Some(reason);
+        });
+    }
+
+    /// 写入 bookTicker 实时顶价 (引擎 BookTick 分支调用; coalesce 后只写最新帧)。
+    pub fn set_best_prices(&self, pair: &str, bid: Decimal, ask: Decimal, event_ms: i64) {
+        let key = self.resolve_key(pair);
+        if let Ok(mut cache) = self.best_prices.write() {
+            cache.insert(key, (bid, ask, event_ms));
+        }
+    }
+
+    /// 最新 bookTicker 买一价 (无 bookTicker 流/未收到帧 → None, 调用方回退盘口)。
+    pub fn best_bid(&self, pair: &str) -> Option<Decimal> {
+        let key = self.resolve_key(pair);
+        self.best_prices.read().ok()?.get(&key).map(|(b, _, _)| *b)
+    }
+
+    /// 最新 bookTicker 卖一价。
+    pub fn best_ask(&self, pair: &str) -> Option<Decimal> {
+        let key = self.resolve_key(pair);
+        self.best_prices.read().ok()?.get(&key).map(|(_, a, _)| *a)
+    }
+
+    /// 用 ack 的即时成交**乐观推进**本地方向持仓缓存 (v4 主循环异步化)。
+    ///
+    /// 替代下单后的同步 REST `refresh_positions`: 用户流成交回报与周期 Reconcile 仍是
+    /// 权威事实源, 本函数只消除 ack 往返窗口内"策略按陈旧持仓重复下单"的空窗。
+    /// 净仓算法复用 Dry Run 的 [`apply_fill_to_net_position`] (两侧口径不允许漂移)。
+    /// 仅适用 one-way 净仓语义; hedge 两侧 / 现货现金腿无法由 ack 单独推导 →
+    /// 返回 `None`, 调用方回退 REST 刷新。
+    pub fn apply_ack_fill(
+        &self,
+        pair: &str,
+        side: OrderSide,
+        filled: Decimal,
+        price: Decimal,
+    ) -> Option<Vec<Position>> {
+        if filled <= Decimal::ZERO {
+            return None;
+        }
+        let key = self.resolve_key(pair);
+        let mut cache = self.position_cache.write().ok()?;
+        let long = cache.get(&format!("{key}|buy")).cloned();
+        let short = cache.get(&format!("{key}|sell")).cloned();
+        let mut entry = net_position(long, short).unwrap_or_else(|| Position {
+            pair: pair.to_string(),
+            side: OrderSide::Buy,
+            size: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+            mark_price: price,
+            liquidation_price: None,
+            unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+        });
+        apply_fill_to_net_position(&mut entry, side, filled, price);
+        entry.mark_price = price;
+        // 仓位已变, 旧强平价不再可信 → 清除 (用户流刷新/对账会回填)。
+        entry.liquidation_price = None;
+        cache.remove(&format!("{key}|buy"));
+        cache.remove(&format!("{key}|sell"));
+        if entry.size > Decimal::ZERO {
+            cache.insert(format!("{key}|{}", side_tag(entry.side)), entry.clone());
+            Some(vec![entry])
+        } else {
+            Some(vec![])
+        }
     }
 
     /// 从交易所刷新持仓 (覆盖式: 交易所返回的定向持仓为准, 空则清仓)。
@@ -656,81 +856,36 @@ impl Context for LiveContext {
         if req.action == OrderAction::CancelPending {
             return self.cancel_owned_orders(&req.pair);
         }
-        let (prefix, base) = parse_pair(&req.pair);
-        let (prefix, base) = (prefix.to_string(), base.to_string());
-        // 032: 空订单号打唯一戳 (毫秒 + 单调序号), 避免同 tick 批量挂单撞 clientOrderId。
-        // 归属前缀稍后由 prepare_live_order 注入, 故此处只保证"批量内互不相同"。
-        let mut req = req;
-        if req.client_order_id.is_empty() {
-            self.order_seq = self.order_seq.wrapping_add(1);
-            req.client_order_id =
-                format!("{}{}", chrono::Utc::now().timestamp_millis(), self.order_seq);
-        }
-        // 拒单 ack 模板 (对齐失败时返回, 与风控拒单同形: 策略循环不中断)
-        let rejected_ack = OrderAck {
-            exchange_order_id: String::new(),
-            client_order_id: req.client_order_id.clone(),
-            pair: req.pair.clone(),
-            side: req.side,
-            price: req.price.unwrap_or(Decimal::ZERO),
-            size: req.size,
-            filled_size: Decimal::ZERO,
-            status: OrderStatus::Rejected,
-        };
-        // ① 实盘下单前处理: 注入归属前缀 + 按已缓存过滤器对齐 (无缓存则不干预)
-        let market = self.market_of(&base);
-        let req = match prepare_live_order(req, market.as_ref(), &self.order_prefix) {
-            Ok((r, adjustments)) => {
-                for a in &adjustments {
-                    tracing::warn!(
-                        target: "align", name = %self.config.name, pair = %r.pair,
-                        "下单参数已对齐: {a}"
-                    );
+        match self.prepare_order(req) {
+            Prepared::Rejected(ack) => Ok(ack),
+            Prepared::Failed(e) => Err(e),
+            Prepared::Ready(exchange, req) => {
+                // v4: Replace 走原子换单单出口 (仅合约 WS 通道覆写实现, 其余默认报错)
+                match self
+                    .run_async(async move {
+                        match req.action {
+                            OrderAction::Replace => match req.replace.as_ref() {
+                                Some(rp) => {
+                                    exchange.replace_order(&req, &rp.cancel_client_order_id).await
+                                }
+                                None => Err(CoreError::InvalidArgument(
+                                    "Replace 缺少待撤旧单号".into(),
+                                )),
+                            },
+                            _ => exchange.place_order(req).await,
+                        }
+                    })
+                {
+                    Ok(ack) => {
+                        self.emit_order_placed(&ack);
+                        Ok(ack)
+                    }
+                    // 传输层失败(网络/鉴权): 同样如实入流, 否则事件流会"少一单"而看不出原因。
+                    Err(e) => {
+                        self.emit_submit_failed(&format!("下单请求失败: {e}"));
+                        Err(e)
+                    }
                 }
-                r
-            }
-            Err(e) => {
-                // 数量/名义不足交易所最小值: 以 Rejected ack 返回 (原因入日志, 不静默丢弃)
-                tracing::warn!(
-                    target: "align", name = %self.config.name, pair = %base,
-                    "对齐拒单: {e}"
-                );
-                let (pair, side) = (rejected_ack.pair.clone(), format!("{:?}", rejected_ack.side));
-                self.emit_event(KIND_ORDER_REJECTED, |ev| {
-                    ev.pair = Some(pair);
-                    ev.side = Some(side);
-                    ev.size = Some(rejected_ack.size.to_string());
-                    ev.reason = Some(format!("对齐拒单: {e}"));
-                });
-                return Ok(rejected_ack);
-            }
-        };
-        // ② 工程护栏 (019-R5): 对齐后再校验 (看到的是实际下单量)
-        if let Some(rejected) = self.guard_reject(&req) {
-            return Ok(rejected);
-        }
-        let exchange = self.resolve_exchange(&prefix)?;
-        match self.run_async(async move { exchange.place_order(req).await }) {
-            Ok(ack) => {
-                // 提交结果(含交易所侧拒单)都记一条: 策略侧最需要知道的是"我下了什么、结果是什么"。
-                self.emit_event(KIND_ORDER_PLACED, |ev| {
-                    ev.pair = Some(ack.pair.clone());
-                    ev.side = Some(format!("{:?}", ack.side));
-                    ev.price = Some(ack.price.to_string());
-                    ev.size = Some(ack.size.to_string());
-                    ev.filled_size = Some(ack.filled_size.to_string());
-                    ev.order_id = Some(ack.exchange_order_id.clone());
-                    ev.client_order_id = Some(ack.client_order_id.clone());
-                    ev.status = Some(format!("{:?}", ack.status));
-                });
-                Ok(ack)
-            }
-            // 传输层失败(网络/鉴权): 同样如实入流, 否则事件流会"少一单"而看不出原因。
-            Err(e) => {
-                self.emit_event(KIND_ORDER_REJECTED, |ev| {
-                    ev.reason = Some(format!("下单请求失败: {e}"));
-                });
-                Err(e)
             }
         }
     }
@@ -1690,6 +1845,19 @@ impl Context for DryRunContext {
                 filled_size: Decimal::ZERO,
                 status: OrderStatus::Cancelled,
             });
+        }
+        // v4 护栏 (与回测同口径): Dry Run 本地撮合只有 GTC/Place 语义, 不支持的原语如实报错。
+        if req.action == OrderAction::Replace {
+            return Err(CoreError::InvalidArgument(
+                "Dry Run 不支持原子换单 (OrderAction::Replace) —— 本地撮合未实现 cancelReplace 语义"
+                    .into(),
+            ));
+        }
+        if req.time_in_force.is_some_and(|t| t != TimeInForce::Gtc) {
+            return Err(CoreError::InvalidArgument(format!(
+                "Dry Run 仅支持 GTC 有效期 (收到 {:?})",
+                req.time_in_force
+            )));
         }
         if let Some(rejected) = self.guard_reject(&req) {
             return Ok(rejected);

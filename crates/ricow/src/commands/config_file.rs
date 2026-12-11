@@ -56,6 +56,9 @@ pub struct ExchangeSection {
     pub demo_secret: Option<String>,
     pub binance_key: Option<String>,
     pub binance_secret: Option<String>,
+    /// 合约交易通道 (v4): `"auto"`(默认, WS 优先 REST 兜底) / `"ws"` / `"rest"`。
+    /// None = 未配置, 等价 auto。
+    pub trade_channel: Option<String>,
 }
 
 /// 市场视野段(019-R4): 交易对列表的默认范围。
@@ -130,6 +133,9 @@ pub fn template_text() -> String {
          demo_secret = \"\"\n\
          binance_key = \"\"\n\
          binance_secret = \"\"\n\
+         # 合约交易通道: auto = WS(ws-fapi)优先、REST 兜底 (默认); ws = 严格 WS; rest = 只用 REST。\n\
+         # 提速与 A/B 延迟对比用; demo 环境暂不支持 ws-fapi, auto 会自动退化 REST。\n\
+         # trade_channel = \"auto\"\n\
          \n\
          # ── ② 市场视野 / Market universe ───────────────────────────────\n\
          # false (默认): 交易对列表只显示 bStock 美股代币\n\
@@ -261,7 +267,8 @@ fn grant_to_user(path: &Path, user: &str) -> Result<(), String> {
     ))
 }
 
-const EXCHANGE_KEYS: [&str; 4] = ["demo_key", "demo_secret", "binance_key", "binance_secret"];
+const EXCHANGE_KEYS: [&str; 5] =
+    ["demo_key", "demo_secret", "binance_key", "binance_secret", "trade_channel"];
 const MARKET_KEYS: [&str; 1] = ["show_all_pairs"];
 /// 038 P1-C: `[supervisor]` 允许的键。
 const SUPERVISOR_KEYS: [&str; 3] = ["restart_policy", "max_retries", "backoff_secs"];
@@ -323,6 +330,19 @@ pub fn load(root: &Path) -> CoreResult<File> {
                 out.exchange.demo_secret = str_opt(t, "demo_secret");
                 out.exchange.binance_key = str_opt(t, "binance_key");
                 out.exchange.binance_secret = str_opt(t, "binance_secret");
+                // trade_channel 值白名单硬校验 (同 supervisor.restart_policy 的口径):
+                // 拼错宁可拒绝启动, 也不静默回退成 auto —— 那会让 A/B 测量拿到假数据。
+                if let Some(v) = t.get("trade_channel").and_then(|v| v.as_str()).map(str::trim) {
+                    if !v.is_empty() {
+                        ricow_binance::TradeChannel::parse(v).map_err(|e| {
+                            CoreError::Auth(format!(
+                                "配置文件 {} 的 [exchange].trade_channel 无效: {e}",
+                                p.display()
+                            ))
+                        })?;
+                        out.exchange.trade_channel = Some(v.to_ascii_lowercase());
+                    }
+                }
             }
             "market" => {
                 check_keys(&p, "market", t, &MARKET_KEYS)?;
@@ -603,6 +623,22 @@ mod tests {
         assert_eq!(f.exchange.demo_key.as_deref(), Some("D"));
         assert_eq!(f.exchange.binance_key.as_deref(), Some("B"));
         assert_eq!(f.exchange.binance_secret, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v4: [exchange].trade_channel 解析 —— 合法值入库, 未知值硬失败 (同 restart_policy 纪律)。
+    #[test]
+    fn test_trade_channel_parse_and_reject() {
+        let root = tmp_root("tchan");
+        write(&root, "[exchange]\ntrade_channel = \" WS \"\n");
+        assert_eq!(load(&root).unwrap().exchange.trade_channel.as_deref(), Some("ws"));
+        write(&root, "[exchange]\ntrade_channel = \"websocket\"\n");
+        let err = load(&root).unwrap_err().to_string();
+        assert!(err.contains("trade_channel"), "报错须点名键: {err}");
+        assert!(err.contains("auto|ws|rest"), "报错须给合法值清单: {err}");
+        // 空值 = 未填写 (与 demo_key 同口径), 不入库
+        write(&root, "[exchange]\ntrade_channel = \"\"\n");
+        assert_eq!(load(&root).unwrap().exchange.trade_channel, None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

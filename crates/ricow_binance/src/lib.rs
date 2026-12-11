@@ -6,6 +6,7 @@
 //! - `futures`: `BnFuturesExchange` (合约实现 `Exchange`, 012)
 //! - `ws`: 现货 WebSocket (市场流 + WebSocket API 用户数据流)
 //! - `futures_ws`: 合约 WebSocket (fapi 盘口 + listenKey 用户数据流)
+//! - `ws_api`: 合约 WebSocket API 交易通道 (ws-fapi 下单/撤单, v4 提速)
 //! - `futures_data`: USDT-M 合约 (fapi) 公共数据源 (K 线 + MMR 元数据, 无密钥)
 
 mod client;
@@ -18,6 +19,7 @@ mod klines_fetch;
 mod retry;
 mod spot;
 mod ws;
+mod ws_api;
 
 pub use client::{validate_quantity, BinanceClient};
 pub use futures::{
@@ -26,6 +28,7 @@ pub use futures::{
 };
 pub use futures_client::{
     parse_available_balance, position_amount, position_liquidation_price, FuturesClient,
+    TradeChannel,
 };
 pub use futures_data::{tier1_mmr_pct, FuturesDataClient, PERP_CONTRACT_TYPES};
 pub use futures_ws::parse_futures_user_event;

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use ricow_core::{
-    parse_pair, Balance, CoreResult, Kline, OrderAck, OrderAction, OrderBook, OrderFill,
-    OrderRequest, OrderSide, OrderStatus, OrderType, Position,
+    parse_pair, Balance, CoreError, CoreResult, Kline, OrderAck, OrderAction, OrderBook, OrderFill,
+    OrderRequest, OrderSide, OrderStatus, OrderType, Position, TimeInForce,
 };
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -2302,6 +2302,8 @@ impl BacktestContext {
                 reduce_only: true,
                 position_side,
                 action: OrderAction::Place,
+                time_in_force: None,
+                replace: None,
             };
             self.execute_fill("CLOSE-ALL", &req, price);
         }
@@ -2443,6 +2445,20 @@ impl Context for BacktestContext {
                 filled_size: Decimal::ZERO,
                 status: OrderStatus::Cancelled,
             });
+        }
+        // v4 回测护栏: bar 回放撮合只实现了 GTC/Place 语义 —— 遇 Replace / 非 GTC TIF
+        // **显式报错**而非静默按 GTC 成交 (防回测结果失真, 撮合真语义等 MM 策略立项再做)。
+        if req.action == OrderAction::Replace {
+            return Err(CoreError::InvalidArgument(
+                "回测不支持原子换单 (OrderAction::Replace) —— 撮合引擎未实现 cancelReplace 语义"
+                    .into(),
+            ));
+        }
+        if req.time_in_force.is_some_and(|t| t != TimeInForce::Gtc) {
+            return Err(CoreError::InvalidArgument(format!(
+                "回测仅支持 GTC 有效期 (收到 {:?}) —— IOC/FOK/GTX 未实现, 拒绝静默降级",
+                req.time_in_force
+            )));
         }
         if let Some(rejected) = self.guard_reject(&req) {
             self.rejected_count += 1;
@@ -3176,6 +3192,42 @@ mod tests {
         assert_eq!(ctx.pending_orders.len(), 1, "非目标 pair 的挂单必须保留");
     }
 
+    /// v4 回测护栏: Replace / 非 GTC TIF 显式报错 (撮合未实现, 禁止静默按 GTC 降级)。
+    #[test]
+    fn test_backtest_guardrail_rejects_replace_and_non_gtc() {
+        let mut params = std::collections::HashMap::new();
+        params.insert("pair".to_string(), crate::config::ConfigValue::String("ETHUSDT".into()));
+        let config = StrategyConfig {
+            name: "guard".into(),
+            strategy_type: "shannon_spot_grid".into(),
+            enabled: true,
+            exchange: "binance".into(),
+            params,
+            dry_run_started_at: None,
+            live_enabled: false,
+            market: "spot".into(),
+            position_mode: "one-way".into(),
+            backtest: None,
+        };
+        let mut ctx = BacktestContext::new(
+            config,
+            Balance { asset: "USDT".into(), free: dec!(10000), locked: Decimal::ZERO },
+        );
+        ctx.step_bar(bar_1m_023(0));
+        let px = ctx.price("ETHUSDT").expect("有价");
+        let ioc = OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, px * dec!(0.5), dec!(1))
+            .with_time_in_force(TimeInForce::Ioc);
+        let e = ctx.place_order(ioc).unwrap_err();
+        assert!(matches!(&e, CoreError::InvalidArgument(m) if m.contains("GTC")), "{e}");
+        let rep = OrderRequest::new_replace("ETHUSDT", OrderSide::Buy, px * dec!(0.5), dec!(1), "old");
+        let e2 = ctx.place_order(rep).unwrap_err();
+        assert!(matches!(&e2, CoreError::InvalidArgument(m) if m.contains("Replace")), "{e2}");
+        // GTC 显式 (与 None 同语义) 必须放行
+        let gtc = OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, px * dec!(0.5), dec!(1))
+            .with_time_in_force(TimeInForce::Gtc);
+        assert_eq!(ctx.place_order(gtc).unwrap().status, OrderStatus::Open);
+    }
+
     #[test]
     fn test_realized_pnl_lifo_matching() {
         // 网格 LIFO 语义: 买 100/90/80 各 1 份, 卖 84 平 1 份 → 配对最近买入 80 → +4。
@@ -3206,6 +3258,8 @@ mod tests {
             reduce_only: false,
             position_side: None,
             action: OrderAction::Place,
+            time_in_force: None,
+            replace: None,
         };
         let sell = |_p: i64| OrderRequest {
             client_order_id: "t".into(),
@@ -3217,6 +3271,8 @@ mod tests {
             reduce_only: false,
             position_side: None,
             action: OrderAction::Place,
+            time_in_force: None,
+            replace: None,
         };
         ctx.execute_fill("b1", &buy(0), dec!(100));
         ctx.execute_fill("b2", &buy(0), dec!(90));

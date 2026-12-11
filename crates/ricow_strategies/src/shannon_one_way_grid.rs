@@ -27,7 +27,8 @@
 use std::collections::HashMap;
 
 use ricow_core::{
-    CoreResult, OrderAction, OrderFill, OrderRequest, OrderSide, OrderStatus, OrderType, OrderUpdate,
+    CoreResult, OrderAction, OrderFill, OrderRequest, OrderSide, OrderStatus, OrderType,
+    OrderUpdate,
 };
 use ricow_strategy::{Context, Strategy, StrategyConfig};
 use rust_decimal::prelude::ToPrimitive;
@@ -88,6 +89,8 @@ fn cancel_pending(pair: &str) -> OrderRequest {
         reduce_only: false,
         position_side: None,
         action: OrderAction::CancelPending,
+        time_in_force: None,
+        replace: None,
     }
 }
 
@@ -103,6 +106,8 @@ fn place_limit(pair: &str, side: OrderSide, price: Decimal, size: Decimal) -> Or
         reduce_only: false,
         position_side: None,
         action: OrderAction::Place,
+        time_in_force: None,
+        replace: None,
     }
 }
 
@@ -134,6 +139,8 @@ fn place_market(pair: &str, side: OrderSide, size: Decimal, tag: &str) -> OrderR
         reduce_only: false,
         position_side: None,
         action: OrderAction::Place,
+        time_in_force: None,
+        replace: None,
     }
 }
 
@@ -471,7 +478,8 @@ impl ShannonOneWayGridFutures {
             if need_cash > avail {
                 self.underfunded_buys += 1;
                 self.underfunded_notional += q_buy * buy_px;
-                let msg = format!(
+                let msg =
+                    format!(
                     "[shannon_one_way_grid_futures] [WARN] 虚拟买单超真实可用: 需保证金 {:.2} > \
                      可用 {:.2} (名义 {:.2}, 杠杆 {:.1}) -> 照常挂出, 待引擎资金就绪成交",
                     need_cash, avail, q_buy * buy_px, leverage
@@ -508,9 +516,7 @@ impl ShannonOneWayGridFutures {
                 self.stall_since = ts;
             }
             if let (Some(since), Some(t)) = (self.stall_since, ts) {
-                if t - since >= 86_400
-                    && self.stall_warned_at.is_none_or(|w| t - w >= 86_400)
-                {
+                if t - since >= 86_400 && self.stall_warned_at.is_none_or(|w| t - w >= 86_400) {
                     self.stall_warned_at = Some(t);
                     let msg = format!(
                         "[shannon_one_way_grid_futures] [WARN] 停摆 ≥1 天: 平衡价 {:.4} 间距 {:.4} 下两侧均无法挂单 \
@@ -546,7 +552,12 @@ impl ShannonOneWayGridFutures {
     }
 
     /// 越界清仓结束: 全撤 + 市价平掉引擎真实净仓剩余, 置 finished (正常结束, 非 FATAL)。
-    fn finish_with_close(&mut self, ctx: &mut dyn Context, pair: &str, close_side: OrderSide) -> Vec<OrderRequest> {
+    fn finish_with_close(
+        &mut self,
+        ctx: &mut dyn Context,
+        pair: &str,
+        close_side: OrderSide,
+    ) -> Vec<OrderRequest> {
         self.finished = true;
         self.finish_reason = "take_profit_exit".to_string();
         self.save_state();
@@ -577,7 +588,11 @@ impl Strategy for ShannonOneWayGridFutures {
         // 数据需求声明: 主时钟 + ATR 序列 (周期与根数由策略显式给出)。
         let interval = {
             let v = cfg_str(ctx, "interval");
-            if v.is_empty() { "1m".to_string() } else { v.to_string() }
+            if v.is_empty() {
+                "1m".to_string()
+            } else {
+                v.to_string()
+            }
         };
         ctx.need_klines("primary", &interval, 1000);
         let mut atr_need = num(ctx, "atr_period", 14.0).floor() as i64 + 1;
@@ -723,8 +738,7 @@ impl Strategy for ShannonOneWayGridFutures {
                 }
                 // 越界清仓已结束的会话: 重启不再交易 (结束态持久化)。
                 self.finished = self.state_get("finished").map(|s| s == "1").unwrap_or(false);
-                self.finish_reason =
-                    self.state_get("finish_reason").cloned().unwrap_or_default();
+                self.finish_reason = self.state_get("finish_reason").cloned().unwrap_or_default();
                 // 重启后必须重挂 (停机撤单兜底已清掉本策略挂单)
                 self.need_rehang = true;
                 self.halted = self.state_get("halted").map(|s| s == "1").unwrap_or(false);
@@ -918,11 +932,8 @@ impl Strategy for ShannonOneWayGridFutures {
                 }
                 let build_price = num(ctx, "build_price", 0.0);
                 let build_amount = num(ctx, "build_amount", 0.0);
-                let trigger = if self.mode == "long" {
-                    price < build_price
-                } else {
-                    price > build_price
-                };
+                let trigger =
+                    if self.mode == "long" { price < build_price } else { price > build_price };
                 if !trigger {
                     return vec![];
                 }
@@ -1134,7 +1145,11 @@ impl Strategy for ShannonOneWayGridFutures {
             self.v_pos,
             self.r_long - self.r_short,
             px,
-            if self.v_pos > 0.0 && self.v_pos * px > 0.0 { self.v_cash / (self.v_pos * px) } else { 0.0 },
+            if self.v_pos > 0.0 && self.v_pos * px > 0.0 {
+                self.v_cash / (self.v_pos * px)
+            } else {
+                0.0
+            },
         );
         self.log(ctx, msg);
         // 网格成交立即全撤重挂 (事件模型); halted 后仍记账 (保持 v_pos 与引擎同步) 但不再产单。
@@ -1559,10 +1574,7 @@ mod tests {
     ///    跨 bar 差值补计; 回测节奏 (逐根连续 bar) 与旧行为一致 (每 bar +1)。
     #[test]
     fn test_stall_bars_bar_aligned() {
-        let mut s = ShannonOneWayGridFutures {
-            interval_secs: 3600,
-            ..Default::default()
-        };
+        let mut s = ShannonOneWayGridFutures { interval_secs: 3600, ..Default::default() };
         // 首拍建立基线 (+1)。
         s.bump_stall(Some(0));
         assert_eq!(s.stall_bars, 1);
@@ -1685,10 +1697,7 @@ mod tests {
             .next_back()
             .expect("应有买成交");
         let last_bar_ts = klines.last().unwrap().open_time.timestamp_millis();
-        assert!(
-            last_bar_ts - last_buy_ts <= 20 * 3_600_000,
-            "下跌后段应仍有成交 (无中途冻结死锁)"
-        );
+        assert!(last_bar_ts - last_buy_ts <= 20 * 3_600_000, "下跌后段应仍有成交 (无中途冻结死锁)");
         // 账本闭合。
         let d_pos: f64 = stat(&report, "stat_ledger_diff_pos").parse().unwrap();
         assert!(d_pos.abs() < 1e-6, "净仓恒等式误差应≈0, got {d_pos}");
@@ -1729,9 +1738,8 @@ mod tests {
             .position(|f| f.client_order_id.starts_with("LIQ-"))
             .expect("应有 LIQ fill");
         assert!(
-            report.fills[liq_idx + 1..]
-                .iter()
-                .all(|f| f.client_order_id.starts_with("LIQ-") || f.client_order_id.starts_with("CLOSE-")),
+            report.fills[liq_idx + 1..].iter().all(|f| f.client_order_id.starts_with("LIQ-")
+                || f.client_order_id.starts_with("CLOSE-")),
             "爆仓后不应再有网格成交"
         );
         // 账本闭合: 强平清零后 v_pos = Q0 + 引擎净仓 (0)。
@@ -1825,13 +1833,17 @@ mod tests {
             ]
         );
         // 必填仅 pair (mode 专属必填项由运行期校验)。
-        let req: Vec<&str> = m.params.iter().filter(|x| x.required).map(|x| x.key.as_str()).collect();
+        let req: Vec<&str> =
+            m.params.iter().filter(|x| x.required).map(|x| x.key.as_str()).collect();
         assert_eq!(req, vec!["pair"]);
         // 第一组固定「基础配置」; mode 为枚举且选项齐全。
         assert_eq!(m.params[0].group.as_deref(), Some("基础配置"));
         let mode = m.params.iter().find(|x| x.key == "mode").unwrap();
         assert_eq!(mode.ty, ParamType::Enum);
-        assert_eq!(mode.options.as_deref(), Some(&["neutral".to_string(), "long".to_string(), "short".to_string()][..]));
+        assert_eq!(
+            mode.options.as_deref(),
+            Some(&["neutral".to_string(), "long".to_string(), "short".to_string()][..])
+        );
         // 默认值口径: interval 1m / atr_mult 3 / mode neutral。
         let def = |k: &str| m.params.iter().find(|x| x.key == k).unwrap().default.clone();
         assert!(matches!(def("interval"), Some(ConfigValue::String(ref s)) if s == "1m"));
@@ -1948,10 +1960,7 @@ mod tests {
         let qty = build.fill_size.to_f64().unwrap();
         // Q0 = v_total/(2·成交价) − 建仓币数 (净仓中心 = 建仓量)。
         let q0: f64 = stat(&report, "stat_q0").parse().unwrap();
-        assert!(
-            (q0 - (30_000.0 / (2.0 * px) - qty)).abs() < 1e-6,
-            "Q0 应为 v_total/(2·px)−qty"
-        );
+        assert!((q0 - (30_000.0 / (2.0 * px) - qty)).abs() < 1e-6, "Q0 应为 v_total/(2·px)−qty");
         // 建仓币数带符号导出 (state 保留 8 位小数, 容差 1e-6)。
         let bq: f64 = stat(&report, "stat_build_qty").parse().unwrap();
         assert!((bq - qty).abs() < 1e-6);
@@ -2000,16 +2009,11 @@ mod tests {
             .expect("应有 DONE- 清仓成交");
         assert_eq!(done.side, OrderSide::Sell);
         // DONE- 之后不再有任何普通网格成交。
-        let done_idx = report
-            .fills
-            .iter()
-            .position(|f| f.client_order_id.starts_with("DONE-"))
-            .unwrap();
+        let done_idx =
+            report.fills.iter().position(|f| f.client_order_id.starts_with("DONE-")).unwrap();
         assert!(
-            report.fills[done_idx + 1..]
-                .iter()
-                .all(|f| f.client_order_id.starts_with("LIQ-")
-                    || f.client_order_id.starts_with("CLOSE-")),
+            report.fills[done_idx + 1..].iter().all(|f| f.client_order_id.starts_with("LIQ-")
+                || f.client_order_id.starts_with("CLOSE-")),
             "结束后不应再产单"
         );
         // 账本闭合 + 期末无仓 (清仓结束)。

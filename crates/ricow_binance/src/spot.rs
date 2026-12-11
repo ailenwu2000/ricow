@@ -6,8 +6,8 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use futures::Stream;
 use ricow_core::{
-    Balance, CoreResult, Exchange, Kline, Market, OrderAck, OrderBook, OrderBookUpdate, OrderInfo,
-    OrderRequest, OrderSide, OrderType, Position, TradeFee, UserEvent,
+    Balance, BookTicker, CoreResult, Exchange, Kline, Market, OrderAck, OrderBook, OrderBookUpdate,
+    OrderInfo, OrderRequest, OrderSide, OrderType, Position, TradeFee, UserEvent,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -132,6 +132,12 @@ impl Exchange for BnSpotExchange {
         let order_type = type_to_str(req.order_type);
         let quantity = format_dec(req.size);
         let price = req.price.map(format_dec);
+        // 现货无 GTX (post-only 是 LIMIT_MAKER 订单类型, 非 TIF; v4 范围不含) → 如实拒绝
+        if req.time_in_force == Some(ricow_core::TimeInForce::Gtx) {
+            return Err(ricow_core::CoreError::InvalidArgument(
+                "现货不支持 GTX (post-only 在现货是 LIMIT_MAKER 订单类型, 未接入)".into(),
+            ));
+        }
 
         let resp = self
             .client
@@ -142,6 +148,7 @@ impl Exchange for BnSpotExchange {
                 &quantity,
                 price.as_deref(),
                 &req.client_order_id,
+                req.time_in_force,
             )
             .await?;
 
@@ -219,6 +226,14 @@ impl Exchange for BnSpotExchange {
         pair: &str,
     ) -> CoreResult<Pin<Box<dyn Stream<Item = OrderBookUpdate> + Send>>> {
         self.client.subscribe_depth(pair).await
+    }
+
+    /// 现货 bookTicker (v4 行情提速, 顺带覆盖)。
+    async fn subscribe_book_ticker(
+        &self,
+        pair: &str,
+    ) -> CoreResult<Pin<Box<dyn Stream<Item = BookTicker> + Send>>> {
+        self.client.subscribe_book_ticker(pair).await
     }
 
     async fn subscribe_user_events(

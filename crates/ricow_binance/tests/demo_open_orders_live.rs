@@ -177,6 +177,7 @@ async fn demo_futures_open_orders_roundtrip() {
             None,
             false,
             Some(&cid_in),
+            None,
         )
         .await
         .expect("合约限价挂单失败");
@@ -243,6 +244,7 @@ async fn demo_futures_rejected_order_surfaces_error() {
             Some(&bad_price.to_string()),
             None,
             false,
+            None,
             None,
         )
         .await

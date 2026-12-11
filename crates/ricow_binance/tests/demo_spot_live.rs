@@ -149,6 +149,7 @@ async fn demo_spot_roundtrip_multiple_pairs() {
                 &qty.to_string(),
                 Some(&limit_price.to_string()),
                 &cid,
+                None,
             )
             .await
             .expect("限价挂单失败");
@@ -161,7 +162,7 @@ async fn demo_spot_roundtrip_multiple_pairs() {
 
         // ⑤ 市价买 → Filled。
         let resp2 = client
-            .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, &cid)
+            .place_order(symbol, "BUY", "MARKET", &qty.to_string(), None, &cid, None)
             .await
             .expect("市价买单失败");
         let filled: Decimal =
@@ -189,7 +190,7 @@ async fn demo_spot_roundtrip_multiple_pairs() {
         if sell_qty >= min_qty {
             let cid_sell = format!("ricow-demo-sell-{symbol}-{}", std::process::id());
             let resp3 = client
-                .place_order(symbol, "SELL", "MARKET", &sell_qty.to_string(), None, &cid_sell)
+                .place_order(symbol, "SELL", "MARKET", &sell_qty.to_string(), None, &cid_sell, None)
                 .await
                 .expect("市价卖失败");
             let sold: Decimal =

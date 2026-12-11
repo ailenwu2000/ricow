@@ -33,7 +33,7 @@ ricow_core: Exchange trait ─► ricow_binance
 | ricow_core | 核心类型(Order/Position/Balance/Kline…)+ Exchange trait |
 | ricow_binance | Binance 现货 REST/HMAC/WS (place_order/cancel/account) + USDT-M 公共数据源 (`FuturesDataClient`: fapi K 线 / 首档 MMR 表) + **fapi 签名交易客户端 `FuturesClient`** (下单/账户/持仓/杠杆/双向持仓, 2026-09-04 testnet 联调新增; 域名 RICOW_BN_BASE_URL / RICOW_FAPI_BASE_URL 可配 demo 测试网) |
 | ricow_strategy | 契约层: `Strategy`/`Context`/`StrategyResolver` trait + 配置(`StrategyConfig`/`BacktestToml`)/ 回测上下文 / 指标(ta)/ PnL / SQLite / **固定工程护栏 `order_guard` = 下单频率 100 单·秒⁻¹ + 单笔名义 ≤ 报价资产权益×10**(两条都是固定常量不进配置面; 只拦数量级笔误不拦"策略就是要重仓"。2026-09-16 019-R5 删除原 `risk.rs` 四条静态限额与装配器; **名义上限为 057-P0-D 新增, 只在 Dry Run 与实盘装配 —— 回测无实时权益基准故不装**; 原 Lua 沙箱 `lua.rs`/`mlua`/exec 注册已于 070 整体删除) |
-| ricow_strategies | ★ 070 新 crate: 内置策略库 —— `StrategyManifest` 类型 + 工厂注册表(`registry.rs` 的 `BUILTIN`: id → manifest + 构造器)+ Rust 策略实现(当前 2 个: `shannon_one_way_grid.rs` 合约香农单向持仓策略 / `shannon_two_way_grid.rs` 合约香农双向持仓策略); 新增策略 = 新模块 + 注册表加一行(引擎/CLI/守卫零改动, 有 dummy 策略扩展性测试钉死) |
+| ricow_strategies | ★ 070 新 crate: 内置策略库 —— `StrategyManifest` 类型 + 工厂注册表(`registry.rs` 的 `BUILTIN`: id → manifest + 构造器)+ Rust 策略实现(当前 3 个: `neutral_grid.rs` 合约中性网格 / `shannon_one_way_grid.rs` 合约香农单向持仓策略 / `shannon_two_way_grid.rs` 合约香农双向持仓策略); 新增策略 = 新模块 + 注册表加一行(引擎/CLI/守卫零改动, 有 dummy 策略扩展性测试钉死) |
 | ricow_engine | headless 核心: Engine 命令分发 / backtest_runner(单标的 + 组合) / loader(经全局 `StrategyResolver` 路由, 070 删 `"lua"` 分支)/ market / **美股层 `nasdaq`(Nasdaq 日线客户端) / `us_tickers`(bStock↔美股映射, 70 只快照) / `market_class`(bStock 现货池识别, 通用能力保留: 当前无内置消费者)**(原 `confirm.rs` preview 机制随 070 删除, 实盘确认走 `ctrl.rs` 内联短语) |
 | ricow | 二进制 `ricow`: clap 子命令分发 + 单一配置文件读写 `commands/config_file.rs`(070 起未知段忽略 + WARN; 老配置 `[ai]`/`[ui]` 段照常解析不报错) + `strategies/catalog.rs`(注册表薄视图, 仅 id 清单)。**原 AI 助手 `ai/` 与 Web UI `web/` 模块已于 070 整体删除**(界面由他人基于库 API 开发, 契约见 strategy-api.md; bin 不可被链接) |
 
@@ -80,8 +80,9 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   - **回测/实盘对称**: 同一份策略代码在回测与实盘零改动可运行, 两路径都走「声明 → 供给 → 读」, 不允许为任一路径在引擎里硬编码。
   - **on_init 幂等约定**: 声明阶段(`on_init` 里的 `need_klines`)只依赖 config, 不依赖 balance/K 线; 回测装配会先跑一次 `on_init` 收集声明再拉数, 故 `on_init` 必须可重复调用。
 - ~~**exec.\*** 执行组件(引擎内置 Rust 实现, 加载时注册全局表, 脚本内可覆盖): `levels` / `pullback_triggered` / `detect_quote` / `ticks_per` / `slice_due` / `side_order`~~ —— 070 随 Lua 体系删除(逻辑并入 Rust 策略本体)
-- 内置策略**共 2 个**(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行):
-  - `shannon_one_way_grid_futures` — 合约香农单向持仓策略(Rust 实现 `ricow_strategies/src/shannon_one_way_grid.rs`, 076 由中性香农网格产品化; 币安式 `neutral_grid_futures` 已于 2026-12-09 删除 —— 仿币安固定金额网格不安全, 整体下线)
+- 内置策略**共 3 个**(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行):
+  - `neutral_grid_futures` — 合约中性网格(071 由香农版重写为币安式固定金额双向网格, Rust 实现 `ricow_strategies/src/neutral_grid.rs`; 079 曾删除, 2026-12-10 恢复)
+  - `shannon_one_way_grid_futures` — 合约香农单向持仓策略(Rust 实现 `ricow_strategies/src/shannon_one_way_grid.rs`, 076 由中性香农网格产品化)
   - `shannon_two_way_grid_futures` — 合约香农双向持仓策略(Rust 实现 `ricow_strategies/src/shannon_two_way_grid.rs`): hedge 持仓模式当前纯多头市价网格(暂不对冲), EMA 金叉死叉驱动 1:1 虚拟账本, |现价−平衡价| 超间距才市价成交、成交后平衡价 := 成交价, 全仓清算
   - 历史清单(Lua 时代内置, **070 全部删除**, 以下仅作历史叙述): `strategies/spot/linear_position_grid.lua` — 现货线性仓位网格(051); `strategies/spot/smart_position.lua` — 现货智能持仓; `strategies/futures/` 合约网格系列 3 个 `shannon_grid_futures`(纯多头) / `shannon_neutral_grid_futures`(中性) / `shannon_short_grid_futures`(做空)
   - ~~现货 `shannon_spot_grid` / `paired_grid` / `shannon_grid` / `shannon_virtual_grid`~~ — **已于 2026-10-09 删除**(现货只保留 linear_position_grid)
@@ -201,7 +202,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   - 数据缺口校验(038 P1-D): 取数后按周期步长扫 `open_time` 连续性, 有缺口即**硬报错**(列前 5 处 + 如实说明"另有 N 处未列出"),
     不再拿稀疏 K 线静默回测出一份看着正常的报告
   - 数据源按市场分支: 现货走交易所 REST; 合约 (futures) 走 fapi 公共数据源 (K 线; MMR 按 symbol 内置首档表,表外回落 1.0%)
-  - 直跑模式: `--strategy <内置 id>` — 经 `ricow_strategies` 注册表 manifest 回填 `market`/`position_mode`/杠杆与参数默认值(bin 侧 `commands/mod.rs::resolve_builtin`; 原 `|lua` 分支与 `resolve_builtin_script` 注入 Lua 源码已随 070 删除); 内置 id 清单见 `ricow_strategies::ids()`(共 2 个: `shannon_one_way_grid_futures` / `shannon_two_way_grid_futures`)
+  - 直跑模式: `--strategy <内置 id>` — 经 `ricow_strategies` 注册表 manifest 回填 `market`/`position_mode`/杠杆与参数默认值(bin 侧 `commands/mod.rs::resolve_builtin`; 原 `|lua` 分支与 `resolve_builtin_script` 注入 Lua 源码已随 070 删除); 内置 id 清单见 `ricow_strategies::ids()`(共 3 个: `neutral_grid_futures` / `shannon_one_way_grid_futures` / `shannon_two_way_grid_futures`)
   - 实例配置模式: `--strategy <name>` 命中 `strategies/<name>.toml` 加载(`type` 填内置策略 id, 参数值在 `[strategy.params]`; 原 `script_path`/内嵌 `script` 的 Lua 通道已随 070 删除)
 - 启动: `ricow start <name>`(经 daemon 后台运行) / `ricow run <name>`(前台调试; 默认 Dry Run, TOML `enabled=false` 拒绝启动)
 - ~~选币: `ricow scan …`~~ —— **已于 2026-09-15 删除**(020-platform-scope-trim: 选币/研究入口与"运行策略的平台"定位正交; 用户拍板删除, 不留废弃代码)
@@ -276,6 +277,59 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
 - **实盘/回测对齐工具(P1-E)**: 见 §五 `align` 条目。
 - **顺带修掉的真 bug**: `check_keys` 的类型表漏了 `[supervisor]` 的两个整数键 —— 用户照模板写 `max_retries = 3`
   会被回一句"必须是字符串"。校验写错的后果和配置写错一样糟(都指向一个说不通的结论)。
+
+### 实盘执行链路极速化 v4 — 主循环异步化 + WS 交易通道(2026-12-11, 代码完成 + demo client 级实测通过; 引擎级 demo 实跑与 WS↔REST A/B 待干净网络环境)
+
+计划: `.trae/documents/realtime-market-making-engine-speed.md`。本节记录已落地的引擎改动与其时序语义差异。
+
+- **交易主路径迁至合约 WS API**(`ricow_binance/src/ws_api.rs`, `wss://ws-fapi.binance.com/ws-fapi/v1`):
+  长连接 + `session.logon` 会话认证(logon 后免逐笔签名), 请求 uuid 关联、响应 oneshot 路由, 并发多路复用;
+  断线指数退避重连 + 重新 logon(复用 `ws.rs::backoff_delay`)。`FuturesClient::place_order/cancel_order` 内部
+  **单一出口** WS 优先、REST 兜底, `Exchange` trait 零改动。开关 `[exchange] trade_channel = auto|ws|rest`(默认 auto,
+  兼作 A/B 延迟测量开关); 建连失败 30s 退避窗口内直接走 REST, 不逐笔试连。
+  **demo 环境无交易 WS API**(2026-12-11 实测, specs/testnet.md v4 探针): `ws_api_base_for` 对 demo 返回 None →
+  auto 干净退化 REST; 主网 ws-fapi 协议可达性与帧结构已实测确认。
+- **兜底纪律(双下单防线)**: WS 错误按「是否确定未发出」分类 —— `CoreError::Network` = 未发出 → 下单可安全退化
+  REST 重发; 已发出后超时/断线 = **结果未知**(Exchange 口径)→ 下单**禁止** REST 重发, 原样上抛交 OrderRegistry
+  按未知处置。撤单幂等无此约束(任何 WS 失败都可退化 REST)。logon 前请求排队(上限 128, 超限按未发出拒绝)。
+
+- **下单不再阻塞主循环**: live 路径 `on_tick`/`on_fill` 产单 → `LiveContext::prepare_order`(本地: cid 打戳 /
+  过滤器对齐 / 工程护栏, 无网络)→ `tokio::spawn` 后台提交 → 结果经 **`LiveEvent::OrderResult`** 回灌主循环统一处置
+  (登记 / 落库 / 拒单回传 / 乐观持仓更新)。慢下单注入下 ticks 照常推进(量化验收项)。
+- **撤单指令保持同步**(`CancelPending` → `cancel_owned_orders` 归属撤单, 只撤本实例前缀单; **禁用 cancelAll**, v4 拍板),
+  结果同样走 `OrderResult` 通道统一入账。
+- **ack 即时成交 → 乐观推进本地净仓**(`LiveContext::apply_ack_fill`, 复用 Dry Run 净仓算法)替代旧同步 REST
+  `refresh_positions`; 用户流成交回报与 5 分钟 Reconcile 仍是权威事实源。hedge / 现货 ack 推导不出两侧仓与现金腿 →
+  回退 REST 刷新(低频路径, 保正确)。
+- **并发护栏**: 在途上限默认 16(策略 params `max_inflight_orders`), 超限排队、结果回灌后 drain。定位是失控护栏非交易所限流。
+- **停机排空**: 主循环退出后等在途结果回灌(超时 5s)才做停机清理; 超时未回的按「结果未知」逐笔入账(与传输失败同口径),
+  排队未提交的单从未发往交易所、只记数不列未知。
+- **Dry Run 不异步化, 只对齐接口**: 本地撮合无网络阻塞保持同步; ack **延迟一拍**经统一回灌通道送达(时序口径:
+  策略在"产单 tick 之后、下一拍决策之前"看到 ack)。回测执行时序零改动(bar 回放保持同步)。
+- **订单原语(v4)**: `OrderRequest` 增 `time_in_force: Option<TimeInForce>`(GTC/IOC/FOK/GTX, None=GTC 旧数据零破坏)
+  与 `replace: Option<ReplaceParams>` + `OrderAction::Replace`(拆字段保 `OrderAction` 的 `Copy`, 全仓按值比较使用)。
+  换单经 `Exchange::replace_order` 默认方法(仅合约 WS `order.modify` 覆写, `cancelReplaceMode=STOP_ON_FAILURE`;
+  REST 原子端点存在性待探针, **不拆撤+下两步**)。现货 GTX 如实拒绝(现货 post-only 是 LIMIT_MAKER 订单类型)。
+- **回测/Dry Run 护栏**: 本地撮合只实现 GTC/Place 语义 —— 遇 `TIF≠GTC` 或 Replace **显式报错**(防静默失真),
+  错误文案指回实盘/回测立项。
+- **行情提速(v4)**: `Exchange::subscribe_book_ticker` 默认不支持(Err → 引擎记日志沿用盘口流), 现货/合约覆盖为
+  `@bookTicker` 实时顶价流(守护重连, 每帧完整快照无需快照重建); `LiveContext` 增 `best_bid/best_ask` 直读缓存。
+  **coalesce**: 主循环把行情流重泵入本地通道(避免 `now_or_never` 排空污染 select! 的 waker), 盘口帧全部合并进
+  book 后每批只决策一次, bookTicker 帧只保留最新一帧。
+- **TradFi 适配(v4)**: 交易对签署(≤36)与下单/对账链路复用既有实现(`inject_prefix` 已保证 36 上限);
+  `parse_perp_symbol` 透传 symbol 元数据的可选 `maxLeverage`(2026-12-11 实测: exchangeInfo **无**此字段,
+  上限判定走 `leverageBracket`); 启动预配置 `BnFuturesExchange::prepare` 先查 `leverageBracket` 上限,
+  超限**报错绝不静默降杠杆**(上限查询失败只记日志, 交交易所拒绝兜底)。
+  **下单前置**: TradFi 单须先签 `POST /fapi/v1/stock/contract` 协议(-4411, 2026-12-11 demo 实测) →
+  `prepare` 启动自动签署(幂等, 失败不阻断); `commissionRate` 对 TradFi 返回 `*CommissionRate` 字段名 → 双口径兼容;
+  实盘 `get_exchange_info` 放行 `TRADIFI_PERPETUAL`(否则启动被"交易所列表未含交易对"挡)。
+  交易对视野: TRADIFI_PERPETUAL 已在既有 EQUITY 池口径内(默认视野可见, 不受 show_all_pairs 过滤影响)。
+- **时钟根治(v4 补)**: `FuturesClient::set_clock_offset_ms` 签名 timestamp 偏移(单一出口 `add_timestamp_and_sign`);
+  `Exchange::apply_clock_skew` 默认 no-op, 合约覆写。demo 模式预检基准改**主网服务器**(demo 集群时钟互差实测
+  秒级且漂移, 拿它判"本机快"是误伤), 预检后另测 demo 口径 skew 注入签名偏移 —— 根治运行中间歇 -1021。
+- **观测口径变更(038 P1-F 修订)**: 下单往返 = 交易所提交→ack(计时在 spawn 任务内, **不再含**本地对齐/护栏);
+  本地拒单不计样本。新增**决策延迟**(行情帧到达 → on_tick 完成)P50/P99, 与下单往返分列 —— 混在一起会让提交提速被
+  决策开销掩盖。
 
 ### 网络请求重试与限流(035, 2026-10-03)
 
