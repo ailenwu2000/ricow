@@ -7,6 +7,7 @@
 //!
 //! 新增策略 DoD = 新模块 + 注册表一行, 引擎/CLI/守卫零改动。
 
+pub mod lock_grid_futures;
 pub mod manifest;
 pub mod neutral_grid;
 pub mod registry;

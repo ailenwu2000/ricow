@@ -16,6 +16,13 @@ pub struct StrategyDef {
 /// 内置策略表 (id 全局唯一, 升序无关)。
 static BUILTIN: &[(&str, StrategyDef)] = &[
     (
+        "lock_grid_futures",
+        StrategyDef {
+            manifest: crate::lock_grid_futures::manifest,
+            create: crate::lock_grid_futures::create,
+        },
+    ),
+    (
         "neutral_grid_futures",
         StrategyDef {
             manifest: crate::neutral_grid::manifest,

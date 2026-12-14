@@ -4,11 +4,16 @@
 //! 每格金额 / 挂单价 (USDT 名义, 买卖统一)。任一成交后成交价即新中间价,
 //! 全撤重挂两侧 (事件模型: on_fill 直接返回撤单 + 新挂单指令)。
 //!
+//! 挂单按净仓位向中和方向整体偏移中间价: 偏移 = −clamp(仓位%×mid_shift_per_pos, ±100%)×间距
+//! (默认每 1% 仓位偏移 2.5% 间距, |仓位|≥40% ≈10 格饱和; 0=禁用)。仓位 = 净名义/投资额
+//! (买正卖负, 与冻结闸门同口径)。净多后卖腿贴回成本快速减仓、净空后买腿贴回卖价快速回补;
+//! ref 锚点仍恒等于成交价, 不受偏移影响。
+//!
 //! 每笔成交推进净头寸 net_qty (买 + / 卖 −, one-way 先平后开天然中和);
 //! 成交入配对栈 (LIFO): 栈非空时, 与栈顶反向的那条挂单腿直接按栈顶 lot 的量下单
 //! (净多积累 → 卖单挂栈顶买单的币数; 净空积累 → 买单挂栈顶卖单的 USDT 额/挂单价),
 //! 成交即弹出栈顶 —— 一笔成交完成配对与减仓, 配对盈亏如实记录, 用网格防止仓位
-//! 单方向积累。间距随 ATR 波动自适应 (含最小间距下限)。净名义敞口 |net_qty|×ref + 每格金额
+//! 单方向积累 (偏移后买入腿贴市价时配对毛利润趋近 0, 属快速回补的设计代价)。间距随 ATR 波动自适应 (含最小间距下限)。净名义敞口 |net_qty|×ref + 每格金额
 //! 超过投资额上限时, 冻结趋势侧挂单并报警 (stat_freeze_count), 配对腿 (减仓方向)
 //! 照常; 敞口回落自动解冻。
 //!
@@ -82,6 +87,13 @@ fn pair_qty(top: Option<GridLot>, side: OrderSide, px: f64) -> Option<f64> {
         OrderSide::Buy => lot.qty * lot.price / px,
     };
     (q > 0.0).then_some(q)
+}
+
+/// 仓位驱动中间价偏移 (快速中和方向): 净多下移、净空上移, 每 1% 净仓位移 step×间距,
+/// 饱和于 ±1 个间距 (step=0.025 时 |仓位|≥40% 封顶; step=0 禁用)。
+/// pos_ratio = 净名义/投资额 (买正卖负), 与冻结闸门同口径。
+fn mid_shift(pos_ratio: f64, step: f64, spacing: f64) -> f64 {
+    (-(pos_ratio * 100.0) * step).clamp(-1.0, 1.0) * spacing
 }
 
 /// 策略实现。
@@ -171,6 +183,16 @@ pub(crate) fn num(ctx: &dyn Context, key: &str, dflt: f64) -> f64 {
     };
     match v {
         Some(v) if v != 0.0 => v,
+        _ => dflt,
+    }
+}
+
+/// 允许 0 为合法值的数值读取 (num 把 0 当缺失回退默认, 会吞掉 "0=禁用" 语义)。
+fn num_zeroable(ctx: &dyn Context, key: &str, dflt: f64) -> f64 {
+    match ctx.config().params.get(key) {
+        Some(ConfigValue::Float(f)) => *f,
+        Some(ConfigValue::Integer(i)) => *i as f64,
+        Some(ConfigValue::String(s)) => s.parse::<f64>().unwrap_or(dflt),
         _ => dflt,
     }
 }
@@ -357,8 +379,18 @@ impl NeutralGridFutures {
         if s <= 0.0 || order_amount <= 0.0 {
             return vec![];
         }
-        let buy_px = r - s;
-        let sell_px = r + s;
+        // 中间价按净仓位向中和方向偏移 (ref 锚点不变, 仅挂单价平移):
+        // 净多下移让卖腿贴回成本快速减仓, 净空对称。
+        let shift_step = num_zeroable(ctx, "mid_shift_per_pos", 0.025).max(0.0);
+        let pos_ratio = if invest_amount > 0.0 && r > 0.0 {
+            self.net_qty * r / invest_amount
+        } else {
+            0.0
+        };
+        let shift = mid_shift(pos_ratio, shift_step, s);
+        let mid = r + shift;
+        let buy_px = mid - s;
+        let sell_px = mid + s;
         let frozen = frozen_leg(self.net_qty, r, order_amount, invest_amount);
 
         let mut orders: Vec<OrderRequest> = vec![cancel_pending(&pair)];
@@ -423,10 +455,11 @@ impl NeutralGridFutures {
         self.rehang_count += 1;
         self.save_state();
         let msg = format!(
-            "[neutral_grid_futures] 网格重挂 #{}: 中间价 {:.4} 基础间距 {:.4} flag={} \
+            "[neutral_grid_futures] 网格重挂 #{}: 中间价 {:.4} 偏移 {:+.4} 基础间距 {:.4} flag={} \
              买 {:.4}×{:.6} / 卖 {:.4}×{:.6} | 净仓 {:.6} 敞口 {:.2}{}",
             self.rehang_count,
             r,
+            shift,
             s,
             self.flag,
             if buy_px > 0.0 { format!("{buy_px:.4}") } else { "-".to_string() },
@@ -1218,8 +1251,8 @@ pub fn manifest() -> StrategyManifest {
         name: "合约中性网格".into(),
         name_en: Some("Neutral Grid (Futures)".into()),
         market: "futures".into(),
-        summary: "USDT-M 合约单向持仓(可多可空)币安式固定金额双向网格: 启动不建仓, 现价上下各挂一格(每格=固定 USDT 名义); 成交后成交价即新中间价, 全撤重挂; 成交入栈, 反向腿按栈顶量配对挂单、成交即配对弹出, 一笔完成减仓, 防止仓位单方向积累; 净名义敞口达到投资额上限即冻结趋势侧并报警; 全仓清算".into(),
-        summary_en: Some("USDT-M one-way (long or short) Binance-style fixed-amount neutral grid: starts flat, hangs one buy and one sell limit a spacing away from the current price (each order is a fixed USDT notional); every fill becomes the new mid price and both sides re-hang; fills stack LIFO and the opposite side re-hangs sized to the stack-top lot, so one fill both pairs (pops the stack) and reduces the position, preventing one-sided build-up; once net notional exposure reaches the investment cap the trend side freezes with an alert; cross liquidation".into()),
+        summary: "USDT-M 合约单向持仓(可多可空)币安式固定金额双向网格: 启动不建仓, 现价上下各挂一格(每格=固定 USDT 名义); 成交后成交价即新中间价, 全撤重挂; 成交入栈, 反向腿按栈顶量配对挂单、成交即配对弹出, 一笔完成减仓, 防止仓位单方向积累; 净名义敞口达到投资额上限即冻结趋势侧并报警; 中间价按净仓位向中和方向偏移(默认每 1% 仓位 2.5% 间距、封顶一个间距)以快速减仓回补; 全仓清算".into(),
+        summary_en: Some("USDT-M one-way (long or short) Binance-style fixed-amount neutral grid: starts flat, hangs one buy and one sell limit a spacing away from the current price (each order is a fixed USDT notional); every fill becomes the new mid price and both sides re-hang; fills stack LIFO and the opposite side re-hangs sized to the stack-top lot, so one fill both pairs (pops the stack) and reduces the position, preventing one-sided build-up; once net notional exposure reaches the investment cap the trend side freezes with an alert; the mid price shifts toward neutralization by a fraction of the spacing per 1% net position (default 2.5%, capped at one spacing) so the position de-risks quickly; cross liquidation".into()),
         description: Some(r##"合约版中性网格(one-way 单向持仓, 可多可空), 币安网格直觉: 杠杆 1~50 倍(默认 10),
 启动不建仓: 以当前价为中间价, 下方一个间距挂买单、上方挂卖单, 每笔数量 = 每格交易金额 / 挂单价
 (USDT 名义, 买卖统一)。任一成交后成交价成为新中间价, 全撤重挂两侧。
@@ -1230,6 +1263,11 @@ pub fn manifest() -> StrategyManifest {
 
 间距 = max(atr_mult × ATR(atr_interval, atr_period), 最小间距下限 × 价格), 随波动自适应,
 下限防低波动期被手续费磨损; 成本门槛自检: 生效间距 < 4×单边费率×价格时 FATAL 停机。
+
+中间价偏移: 两条挂单腿按净仓位向中和方向整体平移 —— 偏移 = −clamp(仓位%×mid_shift_per_pos, ±100%)×间距,
+仓位 = 净名义/投资额(买正卖负, 与冻结闸门同口径; 默认每 1% 仓位偏移 2.5% 间距, |仓位|≥40%≈10 格
+饱和为一个间距; 设 0 禁用)。净多后卖腿贴回成本快速减仓、净空后买腿贴回卖价快速回补; 代价是趋势中
+收割毛利被压缩。中间价锚点(ref)仍恒等于成交价, 偏移只作用于挂单价。
 
 投资额 = 净名义敞口上限(已含杠杆语义, 非保证金预算): 当 |净仓|×中间价 + 每格金额 > 投资额时,
 趋势侧(加重净敞口的一侧)不再挂单并报警(stat_freeze_count/stat_freeze_side), 另一侧照常;
@@ -1251,6 +1289,8 @@ stat_net_pos_final/stat_ledger_diff_pos(账本核对, 应为 0)。
 
 Spacing = max(atr_mult x ATR, a minimum floor x price), so it adapts to volatility; the floor guards against fee churn in dead volatility, and a one-time cost check halts the strategy when the effective spacing is below 4x the one-side fee.
 
+Mid-price shift: both legs translate toward neutralization by clamp(position% x mid_shift_per_pos, ±100%) of the spacing, where position = net notional / investment (+long/−short, the same measure as the freeze gate). With the default 2.5% per 1%, |position| >= 40% (~10 grids) saturates at one spacing; 0 disables. After net longs the sell leg comes back toward cost to de-risk quickly (symmetric after shorts); the trade-off is compressed harvest margin in trends. The mid anchor itself still equals the last fill price - only the order prices shift.
+
 The investment cap is a NET NOTIONAL exposure ceiling (leverage already folded in, not a margin budget): once |net| x mid + one grid amount exceeds it, the trend side stops hanging orders and fires an alert (freeze count/side), while the other side continues; the freeze lifts when exposure falls back. After a one-way move hits the cap the grid goes idle by design - alert only, no chasing. Margin used is roughly exposure / leverage: 10k cap at 10x pins about 1k of margin.
 
 Liquidation price is monitored (advisory warning below a threshold; the closest-ever distance is recorded), and a real liquidation halts the strategy for good with the loss reported separately. Realized/unrealized PnL uses a cost-basis anchor (weighted average cost of the net position), exported alongside the engine's close-first-then-open figures. State persists the mid price, net position, flag and cost anchor for crash-resume.
@@ -1269,6 +1309,7 @@ Warning: leveraged trading. Default cross liquidation - net exposure is capped b
             p("atr_interval", "ATR K 线周期", "ATR Candle Interval", ParamType::Str, "用哪根 K 线算 ATR(如 1h/4h/1d)", "Which candle interval ATR is computed on (e.g. 1h/4h/1d)", Some(ConfigValue::String("1h".into())), false, "网格间距"),
             p("atr_period", "ATR 周期", "ATR Period", ParamType::Int, "ATR 回看根数", "Number of candles ATR looks back over", Some(ConfigValue::Integer(14)), false, "网格间距"),
             p("min_spacing_pct", "最小间距(价格占比)", "Min Spacing (Price %)", ParamType::Float, "间距下限(占价格比例, 0.002 = 0.2% ≈ 4×合约费率; 负数 = 禁用下限); 生效间距 = max(atr_mult×ATR, 该下限×价格), 防 ATR 过窄被手续费磨损", "Spacing floor as a share of price (0.002 = 0.2%, about 4x the futures fee; negative disables it); guards against fee churn when volatility is too low", Some(ConfigValue::Float(0.002)), false, "网格间距"),
+            p("mid_shift_per_pos", "中间价偏移/仓位", "Mid Shift per Position", ParamType::Float, "每 1% 净仓位(净名义/投资额, 买正卖负)中间价向中和方向偏移的间距比例 (0.025=2.5%, |仓位|≥40%≈10 格封顶一个间距; 0=禁用)。净多后卖腿贴回成本快速减仓、净空后买腿贴回卖价快速回补; 代价是趋势中收割毛利被压缩", "Share of grid spacing the mid price shifts toward neutralization per 1% net position (net notional / investment, +long/−short). 0.025 = 2.5%, saturating at one spacing when |position| >= 40% (~10 grids); 0 disables. After net longs the sell leg comes back toward cost to de-risk quickly (symmetric for shorts); the trade-off is compressed harvest margin in trends", Some(ConfigValue::Float(0.025)), false, "网格间距"),
             p("liq_warn_ratio", "爆仓价告警阈值", "Liquidation Warning Threshold", ParamType::Float, "小数(0.1=10%); 任一方向仓距爆仓价 < 该比例打 WARN(只告警不动作)。与引擎的 liq_warn_pct(百分点)是两条通道", "Fraction (0.1 = 10%); warns when either direction's distance to its liquidation price drops below it (advisory only). A separate channel from the engine-level liquidation warning", Some(ConfigValue::Float(0.1)), false, "风控"),
         ],
         backtest: Some(ricow_strategy::BacktestToml {
@@ -1493,6 +1534,18 @@ mod tests {
         assert_eq!(pair_qty(Some(sell_lot), OrderSide::Buy, 0.0), None);
     }
 
+    /// 仓位中间价偏移 (快速中和): 每 1% 仓位 2.5% 间距, 净多下移/净空上移, ±40% 饱和, step=0 禁用。
+    #[test]
+    fn test_mid_shift() {
+        assert_eq!(mid_shift(0.0, 0.025, 2.0), 0.0);
+        assert!((mid_shift(0.01, 0.025, 2.0) + 0.05).abs() < 1e-12, "净多1% 下移 2.5%×2=0.05");
+        assert!((mid_shift(-0.01, 0.025, 2.0) - 0.05).abs() < 1e-12, "净空对称上移");
+        assert!((mid_shift(0.40, 0.025, 2.0) + 2.0).abs() < 1e-12, "40% 恰饱和");
+        assert!((mid_shift(0.90, 0.025, 2.0) + 2.0).abs() < 1e-12, "正向封顶");
+        assert!((mid_shift(-0.90, 0.025, 2.0) - 2.0).abs() < 1e-12, "负向封顶");
+        assert_eq!(mid_shift(0.2, 0.0, 2.0), 0.0, "step=0 禁用");
+    }
+
     /// ④ 爆仓停机: LIQ- 强平 → halted、不再产单、净仓以引擎为真值。
     #[test]
     fn test_liquidation_halts() {
@@ -1630,6 +1683,7 @@ mod tests {
                 "atr_interval",
                 "atr_period",
                 "min_spacing_pct",
+                "mid_shift_per_pos",
                 "liq_warn_ratio"
             ]
         );
@@ -1643,6 +1697,7 @@ mod tests {
         assert_eq!(group("invest_amount"), "资金与杠杆");
         assert_eq!(group("order_amount"), "资金与杠杆");
         assert_eq!(group("atr_mult"), "网格间距");
+        assert_eq!(group("mid_shift_per_pos"), "网格间距");
         assert_eq!(group("liq_warn_ratio"), "风控");
         // 默认值与代码兜底一致。
         let default_f = |k: &str| {
@@ -1656,6 +1711,7 @@ mod tests {
         assert_eq!(default_f("order_amount"), Some(100.0));
         assert_eq!(default_f("atr_mult"), Some(1.5));
         assert_eq!(default_f("min_spacing_pct"), Some(0.002));
+        assert_eq!(default_f("mid_shift_per_pos"), Some(0.025));
         // 双语齐备。
         assert!(m.name_en.is_some() && m.summary_en.is_some());
         assert!(m.description.is_some() && m.description_en.is_some());
