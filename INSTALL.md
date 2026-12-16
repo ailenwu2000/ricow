@@ -34,10 +34,11 @@ ricow-x86_64-unknown-linux-gnu/
 直接按 id 使用):
 
 ```bash
-ricow backtest --strategy shannon_one_way_grid_futures --pair SOLUSDT --days 30
+ricow backtest --strategy <策略id> --pair SOLUSDT --days 30
 ```
 
-内置策略 id 清单见报错提示或 `ricow backtest --help`; 交易对视野见 `ricow pairs`。
+内置策略 id 清单见报错提示或 `ricow backtest --help`(2026-12-14 起旧内置策略已全部下线,
+注册表暂为空, 需自行注册策略后方可回测); 交易对视野见 `ricow pairs`。
 交易所凭据(demo/实盘)写进数据目录的 `ricow.toml` `[exchange]` 段, 首次运行会自动生成模板。
 
 ## 4. 下一步

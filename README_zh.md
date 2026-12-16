@@ -85,7 +85,7 @@ restart_policy = "none"  # "none" | "on-failure"(可配 max_retries / backoff_se
 
 | 档位 | 命令 | 资金 | 前置 |
 |---|---|---|---|
-| 回测 | `ricow backtest --strategy shannon_one_way_grid_futures --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --cash 10000 --param start_price=84.35` | 无 | 零配置 |
+| 回测 | `ricow backtest --strategy <策略id> --pair SOLUSDT --start 2026-03-01 --end 2026-06-01 --cash 10000 --param k=v` | 无 | 零配置 |
 | Dry Run(本地虚拟撮合) | `ricow start <名字>` | 无 | 零配置 |
 | demo(币安测试网**真实下单**) | `ricow start <名字> --demo` | 模拟资金 | `[exchange].demo_*` |
 | 实盘(主网真实资金) | 实例 TOML 声明 `live_enabled = true` + `ricow start <名字> --live --accept-risk` | 真实 | `[exchange].binance_*` + 首次风险确认 + Dry Run 时长门禁 |
@@ -98,11 +98,7 @@ demo 与实盘都真实调用交易所接口, 差别只在域名(`demo-api`/`dem
 
 ### 4. 策略
 
-策略是 **Rust 原生代码**, 编译期嵌入二进制, 没有脚本层。内置注册表(`crates/ricow_strategies`)当前提供 3 个策略:
-
-- `neutral_grid_futures` —— 币安式合约中性网格: 不建仓启动, 中间价上下按 ATR 间距挂固定金额限价单, 成交即改锚全撤重挂; 净名义敞口达投资额上限冻结趋势侧。
-- `shannon_one_way_grid_futures` —— USDT-M 合约香农单向持仓策略, 三模式: neutral 中性(启动不建仓, 真实净仓围绕 0 双向摆动)/ long 做多(下穿建仓价市价建多仓, 永不建空仓, 仓位耗尽市价清仓正常结束)/ short 做空(镜像); 虚拟账本 1:1 价值平衡(invest_amount 为含杠杆名义总资金), 成交即新平衡价全撤重挂; 方向 flag 驱动趋势侧间距指数放大; 全仓清算模型。定位: 长期运行、低风险、保持正向收益(杠杆上限 5x)。
-- `shannon_two_way_grid_futures` —— USDT-M 合约香农双向持仓策略(hedge 持仓模式, 当前纯多头网格, 暂不对冲): invest_amount 为含杠杆名义口径(0 = 余额全额×杠杆), 杠杆 1~20; 市价单事件模型 —— 1h EMA3/6 金叉死叉状态驱动方向, 金叉买入开多、死叉卖出平多(量 cap 到多仓, 有多少卖多少), 买卖都要求 |现价−平衡价| 超过最小网格间距才成交, 成交后平衡价 := 成交价; 买卖量由 1:1 虚拟账本恢复公式计算; 开局不建仓, 首个金叉以 现价+间距 为平衡价播种虚拟账本后直接买入; 死叉无仓位时影子卖出(虚拟账本照常推进, 单列统计); 间距 = max(atr_mult×ATR, 下限×价格); 全仓清算 + 爆仓即停机。定位: 长期低风险正向收益网格(杠杆上限 20x)。
+策略是 **Rust 原生代码**, 编译期嵌入二进制, 没有脚本层。内置注册表(`crates/ricow_strategies`)**当前为空**: 旧内置策略(`neutral_grid_futures` / `shannon_one_way_grid_futures` / `shannon_two_way_grid_futures` / `lock_grid_futures`)因实现缺陷已于 2026-12-14 全部下线。框架不变 —— 新增策略 = 新模块 + 注册表一行, 引擎/CLI 零改动。
 
 每个策略带机器可读的**清单 manifest**(中英文名/说明 + 分组参数 schema), 驱动 `ricow backtest --help`、导出的 `params.json` 与将来的界面。免实例文件直跑内置策略: `ricow run <策略id> --pair <交易对> [--param k=v …]`。要交给 daemon 托管(`start`/`stop`/`restart`), 就在 `$RICOW_ROOT/strategies/<名字>.toml` 手写一份实例配置(`[strategy]` + `[strategy.params]`, 完整配置契约见 [specs/strategy-api.md](specs/strategy-api.md))。写自己的策略 = 用 Rust 实现 `Strategy` trait 并注册 —— 库 API 是策略开发者**与界面开发者**的唯一接口依据(070 起不再内置 Web UI 与 AI 助手, 界面另行开发)。
 

@@ -15,11 +15,9 @@ mod tests {
 
     #[test]
     fn catalog_matches_registry() {
+        // 2026-12-14: 内置策略因实现缺陷全部下线, 注册表为空; 目录视图与注册表同源,
+        // 新策略重新注册后此处自然恢复非空。
         let ids = ids();
-        assert!(!ids.is_empty(), "注册表不应为空");
-        assert!(ids.contains(&"lock_grid_futures"));
-        assert!(ids.contains(&"neutral_grid_futures"));
-        assert!(ids.contains(&"shannon_one_way_grid_futures"));
-        assert!(ids.contains(&"shannon_two_way_grid_futures"));
+        assert!(ids.is_empty(), "内置策略已全部清理, 注册表应为空: {ids:?}");
     }
 }

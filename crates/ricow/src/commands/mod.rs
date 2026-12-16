@@ -665,16 +665,18 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_builtin_injects_manifest_defaults() {
+    fn test_apply_manifest_defaults_injects() {
         use ricow_strategy::ConfigValue;
-        // 032 复审 B: 清单 [[params]] 声明 default 且用户未显式给的键 → 注入生效 params
+        use ricow_strategies::{ManifestParam, ParamType, StrategyManifest};
+        // 2026-12-14: 内置策略已全部下线 (注册表为空), 本测试改用合成清单钉死回填机制:
+        // 清单 [[params]] 声明 default 且用户未显式给的键 → 注入生效 params
         // (报告"测试参数"/params.json 全量可见); 用户显式值不被覆盖; 必填无 default 不注入。
         let mut params = HashMap::new();
         params.insert("pair".into(), ConfigValue::String("SOLUSDT".into()));
         params.insert("atr_mult".into(), ConfigValue::Float(2.0));
-        let config = StrategyConfig {
+        let mut config = StrategyConfig {
             name: "t".into(),
-            strategy_type: "shannon_one_way_grid_futures".into(),
+            strategy_type: "synthetic_probe".into(),
             enabled: true,
             exchange: "binance".into(),
             params,
@@ -684,25 +686,61 @@ mod tests {
             position_mode: "one-way".into(),
             backtest: None,
         };
-        let resolved = resolve_builtin(config).unwrap();
-        // 070: type 保持注册表 id (loader 经 resolver 路由)。
-        assert_eq!(resolved.strategy_type, "shannon_one_way_grid_futures");
-        assert!(resolved.get_str("script").is_none(), "不再注入 script 参数");
+        let mk = |key: &str, default: Option<ConfigValue>, required: bool| ManifestParam {
+            key: key.into(),
+            name: key.into(),
+            name_en: None,
+            ty: ParamType::Str,
+            desc: String::new(),
+            desc_en: None,
+            default,
+            required,
+            options: None,
+            group: None,
+        };
+        let manifest = StrategyManifest {
+            id: "synthetic_probe".into(),
+            name: "合成清单".into(),
+            name_en: None,
+            market: "futures".into(),
+            summary: String::new(),
+            summary_en: None,
+            description: None,
+            description_en: None,
+            suitable: None,
+            unsuitable: None,
+            params: vec![
+                mk("pair", None, true),
+                mk("atr_mult", Some(ConfigValue::Float(3.0)), false),
+                mk("min_spacing_pct", Some(ConfigValue::Float(0.002)), false),
+                mk("interval", Some(ConfigValue::String("1m".into())), false),
+            ],
+            position_mode: Some("one-way".into()),
+            default_leverage: Some(3.0),
+            backtest: Some(ricow_strategy::BacktestToml {
+                fee_side: Some(0.0005),
+                min_notional: Some(5.0),
+                ..Default::default()
+            }),
+        };
+        apply_manifest_defaults(&mut config, &manifest);
+        assert_eq!(config.strategy_type, "synthetic_probe", "type 保持注册表 id 不变");
+        assert!(config.get_str("script").is_none(), "不再注入 script 参数");
         // 声明了 default 的键被注入(f64 / string 两类)
         assert_eq!(
-            resolved.params.get("min_spacing_pct").and_then(|v| v.as_f64()),
+            config.params.get("min_spacing_pct").and_then(|v| v.as_f64()),
             Some(0.002),
             "清单默认值应注入生效 params"
         );
-        assert_eq!(resolved.params.get("interval").and_then(|v| v.as_str()), Some("1m"));
+        assert_eq!(config.params.get("interval").and_then(|v| v.as_str()), Some("1m"));
         // 用户显式值不被覆盖
-        assert_eq!(resolved.params.get("atr_mult").and_then(|v| v.as_f64()), Some(2.0));
+        assert_eq!(config.params.get("atr_mult").and_then(|v| v.as_f64()), Some(2.0));
         // 必填且无默认值的键(pair)不注入
-        assert_eq!(resolved.params.get("pair").and_then(|v| v.as_str()), Some("SOLUSDT"));
+        assert_eq!(config.params.get("pair").and_then(|v| v.as_str()), Some("SOLUSDT"));
         // market/position_mode/杠杆回填不受注入影响
-        assert_eq!(resolved.market, "futures");
-        assert_eq!(resolved.position_mode, "one-way");
-        let bt = resolved.backtest.unwrap();
+        assert_eq!(config.market, "futures");
+        assert_eq!(config.position_mode, "one-way");
+        let bt = config.backtest.unwrap();
         assert_eq!(bt.leverage, Some(3.0), "default_leverage 应回填 [backtest].leverage");
         // `fee_side`/`min_notional` 不是 [[params]] 清单参数: 逐字段合并进生效 [backtest] 段。
         assert_eq!(bt.fee_side, Some(0.0005), "清单 [backtest].fee_side 应合并进生效配置");

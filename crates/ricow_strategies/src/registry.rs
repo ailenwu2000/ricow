@@ -14,36 +14,10 @@ pub struct StrategyDef {
 }
 
 /// 内置策略表 (id 全局唯一, 升序无关)。
-static BUILTIN: &[(&str, StrategyDef)] = &[
-    (
-        "lock_grid_futures",
-        StrategyDef {
-            manifest: crate::lock_grid_futures::manifest,
-            create: crate::lock_grid_futures::create,
-        },
-    ),
-    (
-        "neutral_grid_futures",
-        StrategyDef {
-            manifest: crate::neutral_grid::manifest,
-            create: crate::neutral_grid::create,
-        },
-    ),
-    (
-        "shannon_one_way_grid_futures",
-        StrategyDef {
-            manifest: crate::shannon_one_way_grid::manifest,
-            create: crate::shannon_one_way_grid::create,
-        },
-    ),
-    (
-        "shannon_two_way_grid_futures",
-        StrategyDef {
-            manifest: crate::shannon_two_way_grid::manifest,
-            create: crate::shannon_two_way_grid::create,
-        },
-    ),
-];
+///
+/// 2026-12-14: 旧内置策略 (lock_grid / neutral_grid / shannon_one_way / shannon_two_way)
+/// 因实现缺陷全部下线, 注册表清空; 框架与 DoD 不变, 新策略按上述流程重新注册。
+static BUILTIN: &[(&str, StrategyDef)] = &[];
 
 /// 按 id 查注册项。
 pub fn find(id: &str) -> Option<&'static StrategyDef> {
