@@ -17,7 +17,16 @@ pub struct StrategyDef {
 ///
 /// 2026-12-14: 旧内置策略 (lock_grid / neutral_grid / shannon_one_way / shannon_two_way)
 /// 因实现缺陷全部下线, 注册表清空; 框架与 DoD 不变, 新策略按上述流程重新注册。
-static BUILTIN: &[(&str, StrategyDef)] = &[];
+/// 2026-12-17: 新增 `pmm_simple_futures` (081, 迁移自 hummingbot pmm_simple)。
+static BUILTIN: &[(&str, StrategyDef)] = &[
+    (
+        "pmm_simple_futures",
+        StrategyDef {
+            manifest: crate::pmm_simple::manifest,
+            create: crate::pmm_simple::create,
+        },
+    ),
+];
 
 /// 按 id 查注册项。
 pub fn find(id: &str) -> Option<&'static StrategyDef> {

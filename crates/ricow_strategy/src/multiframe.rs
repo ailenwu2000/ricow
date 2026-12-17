@@ -28,6 +28,7 @@ fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// K 线周期标签 → 毫秒(仅支持本引擎既有周期; 未知返回 None)。
 pub fn tf_ms_of(tf: &str) -> Option<i64> {
     let ms = match tf {
+        "1s" => 1_000,
         "1m" => MINUTE_MS,
         "5m" => 5 * MINUTE_MS,
         "15m" => 15 * MINUTE_MS,

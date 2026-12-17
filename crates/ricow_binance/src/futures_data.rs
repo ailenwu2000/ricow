@@ -82,6 +82,7 @@ impl FuturesDataClient {
     ) -> CoreResult<Vec<Kline>> {
         const MAX_PAGE: u32 = 1000;
         let interval_ms = match interval {
+            "1s" => 1_000_i64,
             "1m" => 60_000_i64,
             "5m" => 300_000,
             "15m" => 900_000,

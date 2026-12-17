@@ -80,8 +80,8 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   - **回测/实盘对称**: 同一份策略代码在回测与实盘零改动可运行, 两路径都走「声明 → 供给 → 读」, 不允许为任一路径在引擎里硬编码。
   - **on_init 幂等约定**: 声明阶段(`on_init` 里的 `need_klines`)只依赖 config, 不依赖 balance/K 线; 回测装配会先跑一次 `on_init` 收集声明再拉数, 故 `on_init` 必须可重复调用。
 - ~~**exec.\*** 执行组件(引擎内置 Rust 实现, 加载时注册全局表, 脚本内可覆盖): `levels` / `pullback_triggered` / `detect_quote` / `ticks_per` / `slice_due` / `side_order`~~ —— 070 随 Lua 体系删除(逻辑并入 Rust 策略本体)
-- 内置策略**当前为空**(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行):
-  - **2026-12-14 内置策略全部下线**: `neutral_grid_futures`(合约中性网格, `ricow_strategies/src/neutral_grid.rs`)/ `shannon_one_way_grid_futures`(合约香农单向持仓, `shannon_one_way_grid.rs`)/ `shannon_two_way_grid_futures`(合约香农双向持仓, `shannon_two_way_grid.rs`)/ `lock_grid_futures`(`lock_grid_futures.rs`)因实现缺陷整体清理, 注册表清空; 引擎/框架/清单机制不变, 待重写后重新注册
+- 内置策略当前含 **1 个**: `pmm_simple_futures`(合约纯做市, `ricow_strategies/src/pmm_simple.rs`, 081 迁移自 hummingbot `pmm_simple`)(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行):
+  - **2026-12-14 旧内置策略全部下线**: `neutral_grid_futures`(合约中性网格, `ricow_strategies/src/neutral_grid.rs`)/ `shannon_one_way_grid_futures`(合约香农单向持仓, `shannon_one_way_grid.rs`)/ `shannon_two_way_grid_futures`(合约香农双向持仓, `shannon_two_way_grid.rs`)/ `lock_grid_futures`(`lock_grid_futures.rs`)因实现缺陷整体清理, 注册表清空; 引擎/框架/清单机制不变; 2026-12-17 `pmm_simple_futures` 重新注册
   - 历史清单(Lua 时代内置, **070 全部删除**, 以下仅作历史叙述): `strategies/spot/linear_position_grid.lua` — 现货线性仓位网格(051); `strategies/spot/smart_position.lua` — 现货智能持仓; `strategies/futures/` 合约网格系列 3 个 `shannon_grid_futures`(纯多头) / `shannon_neutral_grid_futures`(中性) / `shannon_short_grid_futures`(做空)
   - ~~现货 `shannon_spot_grid` / `paired_grid` / `shannon_grid` / `shannon_virtual_grid`~~ — **已于 2026-10-09 删除**(现货只保留 linear_position_grid)
   - **内置清单的必填参数无默认值** —— 直接跑内置策略前先看该策略注册表 manifest 的 `params` schema; 缺必填会 `[FATAL]` 停机 0 成交(旧 `shannon_neutral_grid_futures` 的 `start_price` 即此类; 内置策略下线后暂无清单, 重写时必填项应给默认值或显式提示)。
@@ -200,7 +200,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   - 数据缺口校验(038 P1-D): 取数后按周期步长扫 `open_time` 连续性, 有缺口即**硬报错**(列前 5 处 + 如实说明"另有 N 处未列出"),
     不再拿稀疏 K 线静默回测出一份看着正常的报告
   - 数据源按市场分支: 现货走交易所 REST; 合约 (futures) 走 fapi 公共数据源 (K 线; MMR 按 symbol 内置首档表,表外回落 1.0%)
-  - 直跑模式: `--strategy <内置 id>` — 经 `ricow_strategies` 注册表 manifest 回填 `market`/`position_mode`/杠杆与参数默认值(bin 侧 `commands/mod.rs::resolve_builtin`; 原 `|lua` 分支与 `resolve_builtin_script` 注入 Lua 源码已随 070 删除); 内置 id 清单见 `ricow_strategies::ids()`(2026-12-14 起内置策略全部下线, 清单暂为空)
+  - 直跑模式: `--strategy <内置 id>` — 经 `ricow_strategies` 注册表 manifest 回填 `market`/`position_mode`/杠杆与参数默认值(bin 侧 `commands/mod.rs::resolve_builtin`; 原 `|lua` 分支与 `resolve_builtin_script` 注入 Lua 源码已随 070 删除); 内置 id 清单见 `ricow_strategies::ids()`(2026-12-14 旧内置全部下线, 2026-12-17 起含 `pmm_simple_futures`)
   - 实例配置模式: `--strategy <name>` 命中 `strategies/<name>.toml` 加载(`type` 填内置策略 id, 参数值在 `[strategy.params]`; 原 `script_path`/内嵌 `script` 的 Lua 通道已随 070 删除)
 - 启动: `ricow start <name>`(经 daemon 后台运行) / `ricow run <name>`(前台调试; 默认 Dry Run, TOML `enabled=false` 拒绝启动)
 - ~~选币: `ricow scan …`~~ —— **已于 2026-09-15 删除**(020-platform-scope-trim: 选币/研究入口与"运行策略的平台"定位正交; 用户拍板删除, 不留废弃代码)

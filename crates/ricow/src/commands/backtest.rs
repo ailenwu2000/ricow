@@ -39,7 +39,7 @@ pub struct BacktestArgs {
     /// 回测窗口终点 (YYYY-MM-DD, UTC, 不含); 缺省 = 现在。
     #[arg(long)]
     pub end: Option<String>,
-    /// K 线间隔 (1m/5m/15m/1h/4h/1d, 默认 1h)
+    /// K 线间隔 (1s/1m/5m/15m/1h/4h/1d, 默认 1h; 1s 仅合约)
     #[arg(long)]
     pub interval: Option<String>,
     /// K 线数据源市场 (spot|futures; 缺省跟随策略 market)。仅影响拉哪套 K 线,
@@ -145,7 +145,7 @@ pub(crate) struct BacktestRunSpec {
     pub(crate) pair: Option<String>,
     /// 回测天数(默认 90; start/end 显式窗口会覆盖)。
     pub(crate) days: u32,
-    /// K 线间隔: 1m/5m/15m/1h/4h/1d(默认 1h)。
+    /// K 线间隔: 1s/1m/5m/15m/1h/4h/1d(默认 1h; 1s 仅合约)。
     pub(crate) interval: String,
     /// 窗口起点 YYYY-MM-DD(UTC)。
     pub(crate) start: Option<String>,
@@ -547,6 +547,7 @@ pub(crate) async fn run_backtest_inner(spec: &BacktestRunSpec) -> CoreResult<Bac
     let days = spec.days;
     let interval = spec.interval.clone();
     let hours_per_bar = match interval.as_str() {
+        "1s" => 1.0 / 3_600.0,
         "1m" => 1.0 / 60.0,
         "5m" => 5.0 / 60.0,
         "15m" => 0.25,
@@ -555,7 +556,7 @@ pub(crate) async fn run_backtest_inner(spec: &BacktestRunSpec) -> CoreResult<Bac
         "1d" => 24.0,
         other => {
             return Err(CoreError::InvalidArgument(format!(
-                "unsupported interval: {other} (1m/5m/15m/1h/4h/1d)"
+                "unsupported interval: {other} (1s/1m/5m/15m/1h/4h/1d)"
             )))
         }
     };
@@ -998,6 +999,7 @@ async fn run_portfolio_backtest_cli(
     let t_total = Instant::now();
     let interval = spec.interval.clone();
     let hours_per_bar = match interval.as_str() {
+        "1s" => 1.0 / 3_600.0,
         "1m" => 1.0 / 60.0,
         "5m" => 5.0 / 60.0,
         "15m" => 0.25,
@@ -1006,7 +1008,7 @@ async fn run_portfolio_backtest_cli(
         "1d" => 24.0,
         other => {
             return Err(CoreError::InvalidArgument(format!(
-                "unsupported interval: {other} (1m/5m/15m/1h/4h/1d)"
+                "unsupported interval: {other} (1s/1m/5m/15m/1h/4h/1d)"
             )))
         }
     };

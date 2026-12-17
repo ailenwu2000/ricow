@@ -15,9 +15,10 @@ mod tests {
 
     #[test]
     fn catalog_matches_registry() {
-        // 2026-12-14: 内置策略因实现缺陷全部下线, 注册表为空; 目录视图与注册表同源,
-        // 新策略重新注册后此处自然恢复非空。
+        // 目录视图与注册表同源 (ricow_strategies::ids)。
+        // 2026-12-17: 新策略 `pmm_simple_futures` 注册 (081), 注册表恢复非空。
         let ids = ids();
-        assert!(ids.is_empty(), "内置策略已全部清理, 注册表应为空: {ids:?}");
+        assert!(ids.contains(&"pmm_simple_futures"), "注册表应含 pmm_simple_futures: {ids:?}");
+        assert_eq!(ids.len(), ricow_strategies::manifests().len(), "id 与清单数量一致");
     }
 }

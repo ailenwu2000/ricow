@@ -98,7 +98,7 @@ demo 与实盘都真实调用交易所接口, 差别只在域名(`demo-api`/`dem
 
 ### 4. 策略
 
-策略是 **Rust 原生代码**, 编译期嵌入二进制, 没有脚本层。内置注册表(`crates/ricow_strategies`)**当前为空**: 旧内置策略(`neutral_grid_futures` / `shannon_one_way_grid_futures` / `shannon_two_way_grid_futures` / `lock_grid_futures`)因实现缺陷已于 2026-12-14 全部下线。框架不变 —— 新增策略 = 新模块 + 注册表一行, 引擎/CLI 零改动。
+策略是 **Rust 原生代码**, 编译期嵌入二进制, 没有脚本层。内置注册表(`crates/ricow_strategies`)当前含 **1 个策略**: `pmm_simple_futures`(合约纯做市, 迁移自 hummingbot `pmm_simple`, 见 specs/changes/081)。旧内置策略(`neutral_grid_futures` / `shannon_one_way_grid_futures` / `shannon_two_way_grid_futures` / `lock_grid_futures`)因实现缺陷已于 2026-12-14 全部下线。框架不变 —— 新增策略 = 新模块 + 注册表一行, 引擎/CLI 零改动。
 
 每个策略带机器可读的**清单 manifest**(中英文名/说明 + 分组参数 schema), 驱动 `ricow backtest --help`、导出的 `params.json` 与将来的界面。免实例文件直跑内置策略: `ricow run <策略id> --pair <交易对> [--param k=v …]`。要交给 daemon 托管(`start`/`stop`/`restart`), 就在 `$RICOW_ROOT/strategies/<名字>.toml` 手写一份实例配置(`[strategy]` + `[strategy.params]`, 完整配置契约见 [specs/strategy-api.md](specs/strategy-api.md))。写自己的策略 = 用 Rust 实现 `Strategy` trait 并注册 —— 库 API 是策略开发者**与界面开发者**的唯一接口依据(070 起不再内置 Web UI 与 AI 助手, 界面另行开发)。
 

@@ -8,6 +8,7 @@
 //! 新增策略 DoD = 新模块 + 注册表一行, 引擎/CLI/守卫零改动。
 
 pub mod manifest;
+pub mod pmm_simple;
 pub mod registry;
 
 pub use manifest::{ManifestParam, ParamType, StrategyManifest};

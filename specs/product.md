@@ -58,12 +58,13 @@
 
 ## 六、功能范围(少而精)
 
-### 内置策略(当前为空, Rust 实现, 随版本发布)
+### 内置策略(当前 1 个, Rust 实现, 随版本发布)
 
 > 权威清单 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`(Rust 代码编译期进二进制; `catalog.rs` 为薄视图)。
 > 新增策略 = `ricow_strategies` 新模块 + 注册表加一行(引擎/CLI 零改动)。
 
-- **2026-12-14 内置策略全部下线**: `neutral_grid_futures`(合约中性网格)/ `shannon_one_way_grid_futures`(合约香农单向持仓)/ `shannon_two_way_grid_futures`(合约香农双向持仓)/ `lock_grid_futures` 因实现缺陷整体清理, 注册表清空; 引擎/框架/清单机制不变, 待重写后重新注册
+- `pmm_simple_futures` — 合约纯做市(081, 迁移自 hummingbot `pmm_simple`): 中间价两侧档位限价单, 每档执行器带止盈/止损/限时/移动止损屏障, 超龄全撤重挂, hedge 双向持仓
+- **2026-12-14 旧内置策略全部下线**: `neutral_grid_futures`(合约中性网格)/ `shannon_one_way_grid_futures`(合约香农单向持仓)/ `shannon_two_way_grid_futures`(合约香农双向持仓)/ `lock_grid_futures` 因实现缺陷整体清理, 注册表清空; 引擎/框架/清单机制不变; 2026-12-17 `pmm_simple_futures` 重新注册
 - 历史内置(Lua 时代, **070 全部删除**): 现货 `linear_position_grid`(051 线性仓位网格)/ `smart_position`(智能持仓 + 现金腿吃息)、合约网格系列 `shannon_grid_futures`(纯多头)/ `shannon_neutral_grid_futures`(中性香农, 071 重写为币安式 `neutral_grid_futures`, 该 Rust 版 079 曾删除、2026-12-10 恢复; 其后复活版已于 076 产品化改名为 `shannon_one_way_grid_futures`)/ `shannon_short_grid_futures`(做空); 更早的现货香农系列 4 个已于 2026-10-09 删除
 - ~~**执行组件库 exec**(供用户 Lua 策略调用的执行函数)~~ —— 070 随 Lua 体系删除(逻辑并入 Rust 策略本体); DCA/TWAP/限价回调/阶梯仍是**执行算法(怎么买/怎么卖)**而非独立策略
 
