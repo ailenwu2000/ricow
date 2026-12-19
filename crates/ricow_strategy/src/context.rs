@@ -1846,12 +1846,24 @@ impl Context for DryRunContext {
                 status: OrderStatus::Cancelled,
             });
         }
-        // v4 护栏 (与回测同口径): Dry Run 本地撮合只有 GTC/Place 语义, 不支持的原语如实报错。
+        // v4 原子换单 (与回测同口径): 按 client_order_id 撤旧挂单后继续正常下单。
         if req.action == OrderAction::Replace {
-            return Err(CoreError::InvalidArgument(
-                "Dry Run 不支持原子换单 (OrderAction::Replace) —— 本地撮合未实现 cancelReplace 语义"
-                    .into(),
-            ));
+            let Some(rp) = req.replace.as_ref() else {
+                return Err(CoreError::InvalidArgument(
+                    "Replace 缺少待撤旧单号 (replace.cancel_client_order_id)".into(),
+                ));
+            };
+            let cancel_id = rp.cancel_client_order_id.clone();
+            let key = self.resolve_key(&req.pair);
+            let ids: Vec<String> = self
+                .pending_orders
+                .iter()
+                .filter(|(_, o)| {
+                    self.resolve_key(&o.pair) == key && o.client_order_id == cancel_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            self.pending_orders.retain(|(id, _)| !ids.contains(id));
         }
         if req.time_in_force.is_some_and(|t| t != TimeInForce::Gtc) {
             return Err(CoreError::InvalidArgument(format!(

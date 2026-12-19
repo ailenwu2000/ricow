@@ -2446,13 +2446,26 @@ impl Context for BacktestContext {
                 status: OrderStatus::Cancelled,
             });
         }
-        // v4 回测护栏: bar 回放撮合只实现了 GTC/Place 语义 —— 遇 Replace / 非 GTC TIF
-        // **显式报错**而非静默按 GTC 成交 (防回测结果失真, 撮合真语义等 MM 策略立项再做)。
+        // v4 原子换单: 按 client_order_id 撤旧挂单后继续正常下单 (与实盘 listReplace 同语义)。
+        // 旧单不存在 (已成交/已撤) 时撤单为 no-op, 新单照常入簿 —— 与币安
+        // cancelReplaceMode=AUTO_FAIL 下"旧单已终结仍可下单"的行为一致。
         if req.action == OrderAction::Replace {
-            return Err(CoreError::InvalidArgument(
-                "回测不支持原子换单 (OrderAction::Replace) —— 撮合引擎未实现 cancelReplace 语义"
-                    .into(),
-            ));
+            let Some(rp) = req.replace.as_ref() else {
+                return Err(CoreError::InvalidArgument(
+                    "Replace 缺少待撤旧单号 (replace.cancel_client_order_id)".into(),
+                ));
+            };
+            let cancel_id = rp.cancel_client_order_id.clone();
+            let key = self.resolve_key(&req.pair);
+            let ids: Vec<String> = self
+                .pending_orders
+                .iter()
+                .filter(|(_, o)| {
+                    self.resolve_key(&o.pair) == key && o.client_order_id == cancel_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            self.pending_orders.retain(|(id, _)| !ids.contains(id));
         }
         if req.time_in_force.is_some_and(|t| t != TimeInForce::Gtc) {
             return Err(CoreError::InvalidArgument(format!(
@@ -3192,9 +3205,10 @@ mod tests {
         assert_eq!(ctx.pending_orders.len(), 1, "非目标 pair 的挂单必须保留");
     }
 
-    /// v4 回测护栏: Replace / 非 GTC TIF 显式报错 (撮合未实现, 禁止静默按 GTC 降级)。
+    /// v4: Replace = 按 client_order_id 撤旧 + 下新 (与实盘 listReplace 同语义);
+    /// 非 GTC TIF 仍显式报错 (禁止静默按 GTC 降级)。
     #[test]
-    fn test_backtest_guardrail_rejects_replace_and_non_gtc() {
+    fn test_backtest_replace_swaps_by_client_order_id() {
         let mut params = std::collections::HashMap::new();
         params.insert("pair".to_string(), crate::config::ConfigValue::String("ETHUSDT".into()));
         let config = StrategyConfig {
@@ -3219,13 +3233,33 @@ mod tests {
             .with_time_in_force(TimeInForce::Ioc);
         let e = ctx.place_order(ioc).unwrap_err();
         assert!(matches!(&e, CoreError::InvalidArgument(m) if m.contains("GTC")), "{e}");
-        let rep = OrderRequest::new_replace("ETHUSDT", OrderSide::Buy, px * dec!(0.5), dec!(1), "old");
-        let e2 = ctx.place_order(rep).unwrap_err();
-        assert!(matches!(&e2, CoreError::InvalidArgument(m) if m.contains("Replace")), "{e2}");
         // GTC 显式 (与 None 同语义) 必须放行
         let gtc = OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, px * dec!(0.5), dec!(1))
             .with_time_in_force(TimeInForce::Gtc);
         assert_eq!(ctx.place_order(gtc).unwrap().status, OrderStatus::Open);
+
+        // Replace: 先挂一张具名旧单, 再撤旧下新 → 队列只剩新单。
+        let old = OrderRequest {
+            client_order_id: "mm-old".into(),
+            ..OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, px * dec!(0.4), dec!(1))
+        };
+        assert_eq!(ctx.place_order(old).unwrap().status, OrderStatus::Open);
+        let n_before = ctx.pending_orders.len();
+        let rep = OrderRequest::new_replace("ETHUSDT", OrderSide::Buy, px * dec!(0.45), dec!(1), "mm-old");
+        assert_eq!(ctx.place_order(rep).unwrap().status, OrderStatus::Open, "Replace 新单应入簿");
+        assert_eq!(ctx.pending_orders.len(), n_before, "撤 1 下 1, 队列总数不变");
+        assert!(
+            ctx.pending_orders.iter().all(|(_, r)| r.client_order_id != "mm-old"),
+            "旧单必须被撤掉"
+        );
+        // 待撤旧单不存在 (已成交/已撤) → 撤为 no-op, 新单照常 (AUTO_FAIL 语义)。
+        let rep2 = OrderRequest::new_replace("ETHUSDT", OrderSide::Buy, px * dec!(0.3), dec!(1), "ghost");
+        assert_eq!(ctx.place_order(rep2).unwrap().status, OrderStatus::Open);
+        // 缺待撤单号 → 显式报错。
+        let mut bad = OrderRequest::new_limit("ETHUSDT", OrderSide::Buy, px * dec!(0.3), dec!(1));
+        bad.action = OrderAction::Replace;
+        let e2 = ctx.place_order(bad).unwrap_err();
+        assert!(matches!(&e2, CoreError::InvalidArgument(m) if m.contains("Replace")), "{e2}");
     }
 
     #[test]
