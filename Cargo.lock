@@ -1681,6 +1681,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ricow_web"
+version = "0.7.0"
+dependencies = [
+ "chrono",
+ "ricow_core",
+ "ricow_engine",
+ "ricow_strategies",
+ "ricow_strategy",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ricow · 交易机器人</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<svg class="svg-defs" aria-hidden="true"><defs>
+  <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="7.5" width="16" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M12 7.5V4.5M9 4.5h6M8.5 12.5h1.2M14.3 12.5h1.2M9 16h6"/></symbol>
+  <symbol id="i-create" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M8 9h8M8 13h5M15 16.5h4M17 14.5v4"/></symbol>
+  <symbol id="i-mine" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M7 9h10M7 13h7M7 17h4"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M4 4h16v16H4zM4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol>
+</defs></svg>
+
+<header class="topbar">
+  <div class="brand"><span class="brand-mark">◆</span><span class="brand-text">ricow</span></div>
+  <nav class="topnav">
+    <span class="topnav-item on">交易机器人</span>
+  </nav>
+  <div class="topbar-spacer"></div>
+  <span class="daemon-chip" id="daemon-chip"><i></i>检测中…</span>
+  <span class="top-clock"><svg class="ic"><use href="#i-clock"/></svg><span id="top-clock">—</span></span>
+  <button class="icon-btn" id="btn-refresh" title="刷新数据"><svg class="ic"><use href="#i-refresh"/></svg></button>
+</header>
+
+<div class="shell">
+  <aside class="sidebar">
+    <div class="sb-title"><span>交易机器人</span></div>
+    <nav class="sb-nav">
+      <button class="sb-link active" data-view="create"><svg class="ic"><use href="#i-create"/></svg><span>创建机器人</span></button>
+      <button class="sb-link" data-view="mybots"><svg class="ic"><use href="#i-mine"/></svg><span>我的机器人</span></button>
+    </nav>
+    <div class="sb-section">
+      <div class="sb-section-head">机器人列表</div>
+      <div class="sb-bots" id="sb-bots"></div>
+    </div>
+    <div class="sb-foot">数据来自本地留档 · 不连接交易所</div>
+  </aside>
+
+  <main class="main">
+    <!-- ============ 创建机器人 ============ -->
+    <section class="view" id="view-create">
+      <div class="ws">
+        <div class="ws-center">
+          <div class="chart-card">
+            <div class="symbar">
+              <div class="sym-left">
+                <select id="sym-pair" class="sym-pair" title="本地 K 线库中的交易对"></select>
+                <span class="sym-kind">本地 K 线</span>
+              </div>
+              <div class="sym-stats">
+                <div class="sym-last"><b id="sym-last">—</b><span id="sym-chg" class="sym-chg">—</span></div>
+                <div class="sym-cell"><label>24h最高价</label><span id="sym-high">—</span></div>
+                <div class="sym-cell"><label>24h最低价</label><span id="sym-low">—</span></div>
+                <div class="sym-cell"><label>24h成交量</label><span id="sym-vol">—</span></div>
+                <div class="sym-cell"><label>最近K线</label><span id="sym-time">—</span></div>
+              </div>
+            </div>
+            <div class="chart-bar">
+              <div class="chart-ivs" id="chart-ivs"></div>
+              <div class="chart-bar-right"><span class="chart-src">留档数据 · 非实时盘口</span></div>
+            </div>
+            <div class="chart-legend" id="chart-legend"></div>
+            <div class="chart-wrap">
+              <canvas id="chart"></canvas>
+              <div class="chart-empty" id="chart-empty" hidden>本地 K 线库暂无该交易对的数据</div>
+            </div>
+          </div>
+
+          <div class="rec-head">
+            <div class="rec-tabs">
+              <button class="on" data-rec="running">运行中</button>
+              <button data-rec="history">历史</button>
+              <button data-rec="pnl">盈亏分析</button>
+            </div>
+            <span class="rec-note" id="rec-note">每 8 秒自动刷新</span>
+          </div>
+          <div class="rec-body" id="rec-create"></div>
+        </div>
+
+        <aside class="ws-panel">
+          <div class="panel-head">
+            <b>创建机器人</b>
+            <span class="panel-kind" id="form-strategy-name">—</span>
+          </div>
+          <div class="form-scroll" id="form-scroll">
+            <div class="form-top">
+              <div class="seg" id="mode-seg">
+                <button type="button" class="on" data-mode="dry_run">Dry Run</button>
+                <button type="button" data-mode="demo">Demo</button>
+              </div>
+              <p class="form-mode-tip" id="mode-tip">Dry Run：模拟撮合，不触达交易所。</p>
+              <p class="form-summary" id="form-summary"></p>
+            </div>
+            <form id="create-form" autocomplete="off"></form>
+            <details class="adv">
+              <summary>高级（可选）</summary>
+              <div class="adv-body">
+                <div class="field">
+                  <label for="f-name"><span>实例名</span></label>
+                  <input id="f-name" type="text" placeholder="留空自动命名，如 pmm-btcusdt" autocomplete="off">
+                  <div class="hint">只能用小写字母、数字、- 和 _；同名配置已存在时会拒绝。</div>
+                </div>
+              </div>
+            </details>
+          </div>
+          <div class="panel-foot">
+            <button class="btn-primary" id="btn-create">创建并启动</button>
+            <p class="form-tip">创建后写入 <code>strategies/&lt;实例名&gt;.toml</code>，并通知本机 daemon 启动。实盘请用 CLI（<code>ricow start --live</code>）。</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ============ 我的机器人 ============ -->
+    <section class="view hidden" id="view-mybots">
+      <div class="my-head"><h2>我的机器人</h2><span>本地实例与运行记录</span></div>
+      <div class="my-cards" id="my-cards"></div>
+      <div class="rec-head">
+        <div class="rec-tabs">
+          <button class="on" data-rec="running">运行中</button>
+          <button data-rec="history">历史</button>
+          <button data-rec="pnl">盈亏分析</button>
+        </div>
+        <span class="rec-note">每 8 秒自动刷新</span>
+      </div>
+      <div class="rec-body" id="rec-my"></div>
+      <div class="sub-head">最近成交留档</div>
+      <div class="tbl-wrap" id="my-fills"></div>
+    </section>
+  </main>
+</div>
+
+<div id="toast"></div>
+<div id="modal-root"></div>
+<script src="/app.js"></script>
+</body>
+</html>
