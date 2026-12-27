@@ -183,11 +183,6 @@ pub const SIGNAL_TAIL: usize = 400;
 /// 次 tick = 10^9 级拷贝, 1m 回测根本跑不动。冻结为 100 根同时把"指标输入上限 =
 /// 100 根"固定成契约 (写入 specs/strategy-api.md); 需要更长窗口的指标不走主序列。
 /// 组合信号模式 (full_klines) 不受影响, 仍用 SIGNAL_TAIL = 400。
-// 注: ctx:klines 不再截断 —— 023 引入的 100 根尾窗无设计依据(2026-09-24 用户确认从未
-// 提出), 已撤销, 回测与实盘路径行为一致。常量仅保留以标记该历史行为。
-#[allow(dead_code)]
-const KLINES_TAIL: usize = 100;
-
 /// 该 bar 覆盖时段 `[open, close)` 内的 8h 资金费结算点个数 (UTC 00/08/16)。
 ///
 /// 013 FR-004 修正 L1: 旧实现按 `bar.open_time.hour() ∈ {0,8,16}` 判定 —— 1m/5m 的 00:00–00:59 段 bar

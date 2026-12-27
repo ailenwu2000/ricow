@@ -911,13 +911,6 @@ pub fn build_order_params(
     params
 }
 
-/// 解析 fapi 错误体 `{"code": -2019, "msg": "..."}` (check_bn_response 已处理 HTTP 层,
-/// 此函数供需要 code 级判断的调用方使用; 保持与现货一致的错误传播即可)。
-#[allow(dead_code)]
-pub(crate) fn fapi_error_code(v: &Value) -> Option<i64> {
-    v.get("code").and_then(|c| c.as_i64())
-}
-
 /// 从 account JSON 提取 USDT 计价可用余额 (多个口径: availableBalance 为可开仓余额)。
 pub fn parse_available_balance(account: &Value) -> Option<Decimal> {
     account["availableBalance"].as_str().and_then(|s| Decimal::from_str(s).ok())

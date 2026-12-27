@@ -146,7 +146,7 @@ or use *System Settings → Privacy & Security → Open Anyway*. **Why we don't 
 
 ## Repository layout
 
-- `specs/` — the single documentation tree: constitution / product / architecture / strategy-api (the 070 Rust library contract) / backtest / roadmap / research / changes (SDD artefacts); `lua-api.md` remains only as a historical archive
+- `specs/` — the single documentation tree: constitution / product / architecture / strategy-api (the 070 Rust library contract) / backtest / roadmap / research / changes (SDD artefacts)
 - `crates/` — 6-crate workspace: ricow_core / ricow_binance / ricow_strategy (contract layer) / ricow_strategies (built-in Rust strategies + manifest registry) / ricow_engine / ricow (CLI binary)
 - `crates/ricow_strategies/src/` — built-in strategies: each = implementation + `StrategyManifest` (bilingual metadata + grouped param schema), registered in `registry.rs`
 - `website/` — the landing page served at <https://ricow.xyz> (plain static HTML/CSS, deployed to GitHub Pages by `.github/workflows/pages.yml`)

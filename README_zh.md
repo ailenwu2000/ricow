@@ -149,7 +149,7 @@ xattr -d com.apple.quarantine ./ricow
 
 ## 当前内容
 
-- `specs/` — 唯一文档体系: constitution(项目宪法)/ product(产品方案)/ architecture(架构)/ strategy-api(070 Rust 库 API 契约)/ backtest(回测规范)/ roadmap(里程碑进度)/ research(调研资料)/ changes(变更档案, SDD 流程产物); `lua-api.md` 仅作历史档案保留
+- `specs/` — 唯一文档体系: constitution(项目宪法)/ product(产品方案)/ architecture(架构)/ strategy-api(070 Rust 库 API 契约)/ backtest(回测规范)/ roadmap(里程碑进度)/ research(调研资料)/ changes(变更档案, SDD 流程产物)
 - `crates/` — 6 crate workspace: ricow_core / ricow_binance / ricow_strategy(契约层)/ ricow_strategies(内置 Rust 策略 + 清单注册表)/ ricow_engine / ricow(CLI 二进制)
 - `crates/ricow_strategies/src/` — 内置策略: 每个策略 = 实现 + `StrategyManifest`(双语元数据 + 分组参数 schema), 在 `registry.rs` 注册
 - `website/` — 官网落地页(<https://ricow.xyz>,纯静态 HTML/CSS,由 `.github/workflows/pages.yml` 部署到 GitHub Pages)

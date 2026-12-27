@@ -401,6 +401,7 @@ impl PmmSimpleFutures {
 
     /// 单档挂入场单: 无在途单 → Place; 有 (超龄) → Replace 原子撤旧下新。
     /// 挂单价 = mid ∓ spread×mid, 名义 = 两侧合计 × 权重占比 (原版口径)。
+    #[allow(clippy::too_many_arguments)]
     fn place_entry(
         &mut self,
         ctx: &dyn Context,
@@ -1326,21 +1327,15 @@ impl Strategy for PmmSimpleFutures {
             let levels = if is_buy_leg { &mut self.buy_levels } else { &mut self.sell_levels };
             if let Some(lv) = levels.get_mut(level) {
                 match role {
-                    0 => {
-                        if lv.state == ST_QUOTING && cid.ends_with(&lv.entry_cid) {
-                            lv.entry_cid.clear();
-                            lv.placed_ts = 0;
-                        }
+                    0 if lv.state == ST_QUOTING && cid.ends_with(&lv.entry_cid) => {
+                        lv.entry_cid.clear();
+                        lv.placed_ts = 0;
                     }
-                    1 => {
-                        if lv.state == ST_HOLDING && cid.ends_with(&lv.tp_cid) {
-                            lv.tp_cid.clear();
-                        }
+                    1 if lv.state == ST_HOLDING && cid.ends_with(&lv.tp_cid) => {
+                        lv.tp_cid.clear();
                     }
-                    2 => {
-                        if lv.state == ST_CLOSING {
-                            lv.state = ST_HOLDING; // 余量再判定再平 (TP 由 maintain 补挂)
-                        }
+                    2 if lv.state == ST_CLOSING => {
+                        lv.state = ST_HOLDING; // 余量再判定再平 (TP 由 maintain 补挂)
                     }
                     _ => {}
                 }
@@ -1353,7 +1348,7 @@ impl Strategy for PmmSimpleFutures {
         self.last_reject_ts = now;
         self.reject_streak += 1;
         if self.reject_streak >= 5 {
-            let backoff = (1i64 << (self.reject_streak.min(13) - 5)).min(300).max(5);
+            let backoff = (1i64 << (self.reject_streak.min(13) - 5)).clamp(5, 300);
             self.backoff_until = now + backoff;
             if self.reject_streak == 5 {
                 self.log(
@@ -1589,9 +1584,8 @@ A liquidation halts the strategy for good; the two-leg ledger is reconciled agai
             ];
             // enum 参数补 options (驱动表单下拉)。
             for e in &mut params {
-                match e.key.as_str() {
-                    "take_profit_order_type" => e.options = Some(vec!["LIMIT".into(), "MARKET".into()]),
-                    _ => {}
+                if e.key.as_str() == "take_profit_order_type" {
+                    e.options = Some(vec!["LIMIT".into(), "MARKET".into()]);
                 }
             }
             params

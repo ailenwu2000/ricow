@@ -1,6 +1,6 @@
 # ricow 项目宪法
 
-**版本**: 1.3.0 | **批准日期**: 2026-09-01 | **最后修订**: 2026-12-07
+**版本**: 1.3.1 | **批准日期**: 2026-09-01 | **最后修订**: 2026-12-27
 
 > 修订记录:
 > - 1.0.1 (2026-09-12) — 原则三测试纪律去 HL(移除 Hyperliquid 适配, 见 `specs/changes/009-remove-hyperliquid/`)。
@@ -8,6 +8,7 @@
 >   原则四补充"根级对外文档"的语言分工; 文档体系承认仓根开源文件与 `.github/` 的职责; 新增「分支与发布」章。
 > - 1.2.0 (2026-09-29) — **安全要求章确认渠道由 2 个增至 3 个**: 新增 Web 渠道确认规则(页面显式交互承载普通写操作确认; live 仍逐字长短语), 依据 `specs/changes/032-web-ui-console/spec.md` FR-027~029。
 > - 1.3.0 (2026-12-07) — **070 重大转向**: 策略层由 Lua 脚本改为 Rust 原生实现(原则二重写); AI 助手 / 策略编写部署链 / 内置 Web UI 删除, Web 渠道确认随之下线; 接口契约唯一权威改为 `specs/strategy-api.md`。
+> - 1.3.1 (2026-12-27) — **文档清理**: 已废弃的 Lua 契约 `specs/lua-api.md` 与已下线体系(AI 助手 / 内置 Web UI / 已下线策略)的 40 个变更档案删除(历史见 git); 文档树表述同步去掉 lua-api 注记。
 
 ## 核心原则
 
@@ -46,7 +47,7 @@ spec-kit 命令模板保持官方英文逻辑, 产物由本宪法与 zh preset �
 
 ## 文档体系(唯一权威)
 
-- `specs/` 是**唯一文档树**: constitution(本文件)/ product / architecture / backtest(回测规范)/ strategy-api(策略与界面接口契约, 070)/ roadmap 为系统级 spec(`lua-api.md` 仅作历史参考保留)(living spec, 小更新直接演进, 大变更走变更流程); `specs/testnet.md` 为测试网环境与凭据记录(仅测试网, 已授权入库); `specs/research/` 为调研档案(证据与结论留档, 已定稿不回改); `specs/changes/<feature>/` 为变更档案。
+- `specs/` 是**唯一文档树**: constitution(本文件)/ product / architecture / backtest(回测规范)/ strategy-api(策略与界面接口契约, 070)/ roadmap 为系统级 spec(living spec, 小更新直接演进, 大变更走变更流程); `specs/testnet.md` 为测试网环境与凭据记录(仅测试网, 已授权入库); `specs/research/` 为调研档案(证据与结论留档, 已定稿不回改); `specs/changes/<feature>/` 为变更档案。
 - 变更档案须齐 spec.md / plan.md / tasks.md, 收敛后加 converge.md; 计划产物不留在 `specs/` 之外的临时目录(2026-09-11 澄清, 因 005/006/007 计划曾只落在 `.hermes/plans/`)。
 - 系统级 spec 的"现状描述"必须与代码一致: 每次变更收尾(converge)时同步复核 architecture / strategy-api / backtest 中受影响章节与测试基线数字。
 - `AGENTS.md` 仅为 Hermes 入口指针, 内容单一来源 = 本文件。
