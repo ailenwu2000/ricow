@@ -72,7 +72,7 @@ ricow CLI ──本机 TCP(127.0.0.1:随机端口 + token)──▶ ricow daemon
   - **Time Frontier(无前视)**: 策略永远读不到当前时间点之后的数据 —— 回测由引擎逐 bar 推进 + 可见前缀裁剪, 实盘由引擎按声明预装后逐 tick 供给; 可见性由引擎单方控制, 策略无法绕过。
   - **回测/实盘对称**: 同一份策略代码在回测与实盘零改动可运行, 两路径都走「声明 → 供给 → 读」, 不允许为任一路径在引擎里硬编码。
   - **on_init 幂等约定**: 声明阶段(`on_init` 里的 `need_klines`)只依赖 config, 不依赖 balance/K 线; 回测装配会先跑一次 `on_init` 收集声明再拉数, 故 `on_init` 必须可重复调用。
-- 内置策略当前含 **1 个**: `pmm_simple_futures`(合约纯做市, `ricow_strategies/src/pmm_simple.rs`, 081 迁移自 hummingbot `pmm_simple`)(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行)
+- 内置策略当前含 **2 个**: `pmm_simple_futures`(合约纯做市, `ricow_strategies/src/pmm_simple.rs`, 081 迁移自 hummingbot `pmm_simple`) 与 `stack_long_grid_futures`(合约做多栈式对冲网格, `ricow_strategies/src/stack_long_grid.rs`, 082)(Rust 代码编译期进二进制, 注册表 = `crates/ricow_strategies/src/registry.rs` 的 `BUILTIN`; `crates/ricow/src/strategies/catalog.rs` 为注册表薄视图; 新增策略 = 新模块 + 注册表加一行)
   - **2026-12-14 旧内置策略全部下线**: `neutral_grid_futures` / `shannon_one_way_grid_futures` / `shannon_two_way_grid_futures` / `lock_grid_futures` 因实现缺陷整体清理, 注册表清空; 070 前的 Lua 时代内置策略与 `exec.*` 执行组件一并删除(历史见 git)。
   - **内置清单的必填参数无默认值** —— 直接跑内置策略前先看该策略注册表 manifest 的 `params` schema; 缺必填会 `[FATAL]` 停机 0 成交。
 - 用户策略: `<项目根>/strategies/<name>.toml`(实例配置, 机制 070 保留; `type` 填内置策略 id, 参数值写在 `[strategy.params]`)。原 Lua 源码 + `.toml` 清单的"用户自带脚本"通道已于 070 删除。

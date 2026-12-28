@@ -10,6 +10,7 @@
 pub mod manifest;
 pub mod pmm_simple;
 pub mod registry;
+pub mod stack_long_grid;
 
 pub use manifest::{ManifestParam, ParamType, StrategyManifest};
 pub use registry::{Registry, StrategyDef, find, ids, manifests};

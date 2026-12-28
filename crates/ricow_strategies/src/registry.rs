@@ -26,6 +26,13 @@ static BUILTIN: &[(&str, StrategyDef)] = &[
             create: crate::pmm_simple::create,
         },
     ),
+    (
+        "stack_long_grid_futures",
+        StrategyDef {
+            manifest: crate::stack_long_grid::manifest,
+            create: crate::stack_long_grid::create,
+        },
+    ),
 ];
 
 /// 按 id 查注册项。
