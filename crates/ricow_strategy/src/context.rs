@@ -961,10 +961,10 @@ impl Context for LiveContext {
     /// 这是实盘侧 `ctx:klines` 能从空到有的关键 —— 此前实盘上下文的 klines_cache 无人填充,
     /// 导致策略在第一个守卫(K 线)就 return, 永不动作(2026-09-24 demo 实测定位)。
     fn tick_kline(&self, pair: &str, price: Decimal, now_ms: i64) {
-        // 主时钟周期 = 策略声明的 primary; 未声明 → no-op(如实暴露, 不猜默认)。
+        // 主时钟周期 = 策略声明的 primary; 未声明 → no-op(策略不用 K 线, 静默跳过)。
         let Some(tf) = self.declarations.iter().find(|d| d.role == "primary").map(|d| d.tf.clone())
         else {
-            tracing::warn!(target: "context", "策略未声明 primary 主时钟, tick_kline 跳过");
+            tracing::debug!(target: "context", "策略未声明 primary 主时钟, tick_kline 跳过");
             return;
         };
         let Some(step) = crate::tf_ms_of(&tf) else {
@@ -2022,10 +2022,10 @@ impl Context for DryRunContext {
     /// 这是实盘侧 `ctx:klines` 能从空到有的关键 —— 此前实盘上下文的 klines_cache 无人填充,
     /// 导致策略在第一个守卫(K 线)就 return, 永不动作(2026-09-24 demo 实测定位)。
     fn tick_kline(&self, pair: &str, price: Decimal, now_ms: i64) {
-        // 主时钟周期 = 策略声明的 primary; 未声明 → no-op(如实暴露, 不猜默认)。
+        // 主时钟周期 = 策略声明的 primary; 未声明 → no-op(策略不用 K 线, 静默跳过)。
         let Some(tf) = self.declarations.iter().find(|d| d.role == "primary").map(|d| d.tf.clone())
         else {
-            tracing::warn!(target: "context", "策略未声明 primary 主时钟, tick_kline 跳过");
+            tracing::debug!(target: "context", "策略未声明 primary 主时钟, tick_kline 跳过");
             return;
         };
         let Some(step) = crate::tf_ms_of(&tf) else {
